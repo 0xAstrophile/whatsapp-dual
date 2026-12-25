@@ -68,14 +68,21 @@ pub struct MultiApp {
     update_action: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     last_update_check: Option<std::time::Instant>,
     update_available: Option<crate::update::Manifest>,
+    /// Account-switch fade: when the switch happened (overlay decays).
+    switch_fade: Option<std::time::Instant>,
+    saved_theme: theme::ThemeChoice,
 }
 
 impl MultiApp {
     pub fn new(ctx: &egui::Context, demo: bool) -> MultiApp {
         let (root, registry, registry_error) = if demo {
             // Demo mode must not migrate or write the user's real data.
-            let root =
-                std::env::temp_dir().join(format!("whatsapp-rs-demo-{}", std::process::id()));
+            let root = std::env::var_os("WHATSAPP_RS_DATA_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!("whatsapp-rs-demo-{}", std::process::id()))
+                });
             let profile = AccountProfile {
                 id: AccountId::new("default").expect("valid id"),
                 label: "Demo".into(),
@@ -114,6 +121,17 @@ impl MultiApp {
             }
         };
 
+        // Global theme choice (default Original). Demo may override via
+        // WHATSAPP_DUAL_THEME for screenshots; it never writes real data.
+        if demo {
+            if let Ok(k) = std::env::var("WHATSAPP_DUAL_THEME") {
+                theme::set_choice_instant(theme::ThemeChoice::from_key(&k));
+            } else {
+                theme::load_choice(&root);
+            }
+        } else {
+            theme::load_choice(&root);
+        }
         let active = registry.active_index();
         let connect = registry_error.is_none();
         // Process-wide notification identity + toast wake: owned here, once.
@@ -189,6 +207,8 @@ impl MultiApp {
             update_action: Default::default(),
             last_update_check: None,
             update_available: None,
+            switch_fade: None,
+            saved_theme: theme::choice(),
         };
         if connect {
             // Quiet is process-wide; seed it from the active account, then
@@ -261,6 +281,9 @@ impl MultiApp {
             accounts::append_account_log(&self.root, id, "account selected");
         }
         self.apply_background(ctx, false);
+        if crate::motion::enabled() {
+            self.switch_fade = Some(std::time::Instant::now());
+        }
         ctx.request_repaint();
     }
 
@@ -677,7 +700,7 @@ impl MultiApp {
 
     fn rail(&mut self, ui: &mut Ui, rect: Rect) -> Option<Pending> {
         let pal = theme::pal(ui.ctx().global_style().visuals.dark_mode);
-        ui.painter().rect_filled(rect, 0.0, pal.header);
+        ui.painter().rect_filled(rect, 0.0, pal.rail);
         ui.painter().vline(
             rect.right() - 0.5,
             rect.y_range(),
@@ -742,19 +765,26 @@ impl MultiApp {
                     let response = response.on_hover_text(format!(
                         "{label}\n{detail}\nKlik untuk pindah akun · klik kanan untuk opsi"
                     ));
-                    if selected {
+                    let sel_k = crate::motion::ease_out(
+                        ui.ctx().animate_bool_with_time(
+                            Id::new(("rail-sel", id.as_str())),
+                            selected,
+                            if crate::motion::enabled() { 0.18 } else { 0.0 },
+                        ),
+                    );
+                    if sel_k > 0.0 {
                         ui.painter().rect_filled(
                             Rect::from_min_size(
                                 pos2(entry.left() + 6.0, entry.top() + 3.0),
                                 vec2(RAIL_W - 12.0, 66.0),
                             ),
                             CornerRadius::same(14),
-                            pal.selected,
+                            pal.selected.gamma_multiply(sel_k),
                         );
                         ui.painter().rect_filled(
                             Rect::from_min_size(
-                                pos2(entry.left(), entry.top() + 14.0),
-                                vec2(3.0, 44.0),
+                                pos2(entry.left(), entry.top() + 14.0 + 22.0 * (1.0 - sel_k)),
+                                vec2(3.0, 44.0 * sel_k),
                             ),
                             CornerRadius::same(2),
                             pal.accent,
@@ -814,7 +844,7 @@ impl MultiApp {
                     ui.painter().circle_filled(
                         pos2(center.x + 14.0, center.y + 14.0),
                         5.5,
-                        pal.header,
+                        pal.rail,
                     );
                     ui.painter()
                         .circle_filled(pos2(center.x + 14.0, center.y + 14.0), 4.0, status);
@@ -826,13 +856,13 @@ impl MultiApp {
                             unread.to_string()
                         };
                         let badge_center = pos2(center.x - 15.0, center.y - 15.0);
-                        ui.painter().circle_filled(badge_center, 10.0, pal.accent);
+                        ui.painter().circle_filled(badge_center, 10.0, pal.badge);
                         ui.painter().text(
                             badge_center,
                             Align2::CENTER_CENTER,
                             text,
                             bold(9.0),
-                            pal.on_accent,
+                            pal.on_badge,
                         );
                     }
 
@@ -1023,7 +1053,7 @@ impl MultiApp {
             .order(egui::Order::Tooltip)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                let card = if pal.dark { theme::hex(0x233138) } else { Color32::WHITE };
+                let card = pal.window;
                 egui::Frame::popup(ui.style())
                     .fill(card)
                     .inner_margin(18.0)
@@ -1501,6 +1531,14 @@ impl backend::App for MultiApp {
 
         self.apply_background(ctx, false);
         self.poll_update(ctx);
+        if theme::transitioning() {
+            ctx.request_repaint();
+        }
+        if theme::choice() != self.saved_theme {
+            self.saved_theme = theme::choice();
+            theme::save_choice(&self.root);
+            theme::setup_style(ctx);
+        }
 
         let unread: usize = self.apps.iter().map(|a| a.unread_chats()).sum();
         let title = if unread == 0 {
@@ -1588,6 +1626,17 @@ impl backend::App for MultiApp {
             backend::App::ui(&mut self.apps[active], &mut main_ui);
         }
 
+        if let Some(started) = self.switch_fade {
+            let t = started.elapsed().as_secs_f32() / 0.16;
+            if t >= 1.0 {
+                self.switch_fade = None;
+            } else {
+                let pal = theme::pal(ctx.global_style().visuals.dark_mode);
+                let a = (1.0 - crate::motion::ease_out(t)) * 0.55;
+                ui.painter().rect_filled(main, 0.0, pal.panel.gamma_multiply(a));
+                ctx.request_repaint();
+            }
+        }
         if self.dialog.is_none() {
             if let Some(error) = self.registry_error.clone() {
                 // Show once at startup; registry_error remains set to keep

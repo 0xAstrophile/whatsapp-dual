@@ -9,7 +9,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "WhatsApp Dual"
-!define APP_VERSION "0.2.8-dual.3"
+!define APP_VERSION "0.2.8-dual.4"
 !define APP_PUBLISHER "0xAstrophile (Whatsapp-rs fork)"
 !define APP_EXE "whatsapp.exe"
 !define APP_ICON "whatsapp-dual.ico"

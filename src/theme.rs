@@ -5,7 +5,9 @@ use egui::{
     Theme,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
 /// Segoe Fluent Icons / Segoe MDL2 Assets code points (ship with Windows).
 pub mod icon {
@@ -73,13 +75,126 @@ pub struct Pal {
     pub danger: Color32,
     pub quote_bg: Color32,
     pub system: Color32,
+    /// account rail background
+    pub rail: Color32,
+    /// dialog / popup card
+    pub window: Color32,
+    pub bubble_out_text: Color32,
+    pub badge: Color32,
+    pub on_badge: Color32,
+    /// denser rows (Compact Pro)
+    pub compact: bool,
 }
 
 pub const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-pub fn pal(dark: bool) -> Pal {
+/// The five looks Ximena picked. `Original` is the pre-existing appearance
+/// (follows the per-account system/light/dark setting); the others are fixed
+/// flat palettes. Stored globally in `theme.json` at the data root.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeChoice {
+    Original,
+    Compact,
+    Official,
+    Mono,
+    Sand,
+}
+
+impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 5] = [
+        ThemeChoice::Original,
+        ThemeChoice::Compact,
+        ThemeChoice::Official,
+        ThemeChoice::Mono,
+        ThemeChoice::Sand,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeChoice::Original => "Original",
+            ThemeChoice::Compact => "Compact Pro",
+            ThemeChoice::Official => "Official WhatsApp",
+            ThemeChoice::Mono => "Mono",
+            ThemeChoice::Sand => "Soft Sand",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            ThemeChoice::Original => "original",
+            ThemeChoice::Compact => "compact",
+            ThemeChoice::Official => "official",
+            ThemeChoice::Mono => "mono",
+            ThemeChoice::Sand => "sand",
+        }
+    }
+    pub fn from_key(k: &str) -> ThemeChoice {
+        ThemeChoice::ALL.into_iter().find(|c| c.key() == k).unwrap_or(ThemeChoice::Original)
+    }
+    /// Fixed brightness for the named themes; `None` = Original follows the
+    /// account's system/light/dark setting.
+    pub fn fixed_dark(self) -> Option<bool> {
+        match self {
+            ThemeChoice::Original => None,
+            ThemeChoice::Compact | ThemeChoice::Official => Some(true),
+            ThemeChoice::Mono | ThemeChoice::Sand => Some(false),
+        }
+    }
+}
+
+static CHOICE: AtomicU8 = AtomicU8::new(0);
+static LAST_DARK: AtomicU8 = AtomicU8::new(1);
+/// Palette crossfade on theme change: (from, started). 180 ms ease-out,
+/// flat colors only; skipped entirely when motion is off.
+static FADE: Mutex<Option<(Pal, Instant)>> = Mutex::new(None);
+
+pub fn choice() -> ThemeChoice {
+    ThemeChoice::ALL[(CHOICE.load(Ordering::Relaxed) as usize).min(4)]
+}
+
+/// Switch theme, crossfading the palette. Returns true if it changed.
+pub fn set_choice(next: ThemeChoice) -> bool {
+    if choice() == next {
+        return false;
+    }
+    if crate::motion::enabled() {
+        let from = pal(LAST_DARK.load(Ordering::Relaxed) != 0);
+        *FADE.lock().unwrap() = Some((from, Instant::now()));
+    }
+    CHOICE.store(next as u8, Ordering::Relaxed);
+    true
+}
+
+/// Set without animation (startup / restore).
+pub fn set_choice_instant(next: ThemeChoice) {
+    CHOICE.store(next as u8, Ordering::Relaxed);
+    *FADE.lock().unwrap() = None;
+}
+
+pub fn transitioning() -> bool {
+    FADE.lock().unwrap().is_some()
+}
+
+/// Load the global choice from `<root>/theme.json` (DPAPI-sealed like the
+/// other settings). Missing/corrupt = Original.
+pub fn load_choice(root: &std::path::Path) {
+    if let Ok(Some(bytes)) = crate::vault::read_secure(&root.join("theme.json")) {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(k) = v.get("theme").and_then(|t| t.as_str()) {
+                set_choice_instant(ThemeChoice::from_key(k));
+                return;
+            }
+        }
+    }
+    set_choice_instant(ThemeChoice::Original);
+}
+
+pub fn save_choice(root: &std::path::Path) {
+    let bytes = serde_json::json!({ "theme": choice().key() }).to_string();
+    let _ = crate::vault::write_secure(&root.join("theme.json"), bytes.as_bytes());
+}
+
+fn original_pal(dark: bool) -> Pal {
     if dark {
         Pal {
             dark,
@@ -100,6 +215,12 @@ pub fn pal(dark: bool) -> Pal {
             danger: hex(0xf15c6d),
             quote_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 70),
             system: hex(0x182229),
+            rail: hex(0x202c33),
+            window: hex(0x233138),
+            bubble_out_text: hex(0xe9edef),
+            badge: hex(0x00a884),
+            on_badge: hex(0x111b21),
+            compact: false,
         }
     } else {
         Pal {
@@ -121,8 +242,178 @@ pub fn pal(dark: bool) -> Pal {
             danger: hex(0xea0038),
             quote_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
             system: hex(0xffffff),
+            rail: hex(0xf0f2f5),
+            window: hex(0xffffff),
+            bubble_out_text: hex(0x111b21),
+            badge: hex(0x00a884),
+            on_badge: hex(0xffffff),
+            compact: false,
         }
     }
+}
+
+fn named_pal(c: ThemeChoice) -> Pal {
+    match c {
+        // Telegram-like slate blue, denser rows.
+        ThemeChoice::Compact => Pal {
+            dark: true,
+            panel: hex(0x17212b),
+            header: hex(0x17212b),
+            chat_bg: hex(0x0e1621),
+            bubble_in: hex(0x182533),
+            bubble_out: hex(0x2b5278),
+            line: hex(0x232e3a),
+            text: hex(0xe6edf3),
+            dim: hex(0x7f91a4),
+            accent: hex(0x2ea6ff),
+            on_accent: hex(0xffffff),
+            hover: hex(0x1e2a38),
+            selected: hex(0x2b5278),
+            field: hex(0x1e2a38),
+            tick_read: hex(0x53bdeb),
+            danger: hex(0xf15c6d),
+            quote_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+            system: hex(0x182533),
+            rail: hex(0x0e1621),
+            window: hex(0x1e2a38),
+            bubble_out_text: hex(0xe6edf3),
+            badge: hex(0x2ea6ff),
+            on_badge: hex(0xffffff),
+            compact: true,
+        },
+        // WhatsApp's own dark teal-grey, tidied.
+        ThemeChoice::Official => Pal {
+            dark: true,
+            panel: hex(0x111b21),
+            header: hex(0x202c33),
+            chat_bg: hex(0x0b141a),
+            bubble_in: hex(0x202c33),
+            bubble_out: hex(0x005c4b),
+            line: hex(0x222d34),
+            text: hex(0xe9edef),
+            dim: hex(0x8696a0),
+            accent: hex(0x00a884),
+            on_accent: hex(0xffffff),
+            hover: hex(0x202c33),
+            selected: hex(0x2a3942),
+            field: hex(0x202c33),
+            tick_read: hex(0x53bdeb),
+            danger: hex(0xf15c6d),
+            quote_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+            system: hex(0x182229),
+            rail: hex(0x111b21),
+            window: hex(0x233138),
+            bubble_out_text: hex(0xe9edef),
+            badge: hex(0x00a884),
+            on_badge: hex(0x111b21),
+            compact: false,
+        },
+        // Black/white/grey editorial; green only for badge + online.
+        ThemeChoice::Mono => Pal {
+            dark: false,
+            panel: hex(0xffffff),
+            header: hex(0xffffff),
+            chat_bg: hex(0xfafafa),
+            bubble_in: hex(0xf4f4f5),
+            bubble_out: hex(0x18181b),
+            line: hex(0xe4e4e4),
+            text: hex(0x18181b),
+            dim: hex(0x71717a),
+            accent: hex(0x18181b),
+            on_accent: hex(0xffffff),
+            hover: hex(0xf4f4f5),
+            selected: hex(0xf4f4f5),
+            field: hex(0xf4f4f5),
+            tick_read: hex(0x53bdeb),
+            danger: hex(0xea0038),
+            quote_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
+            system: hex(0xffffff),
+            rail: hex(0xffffff),
+            window: hex(0xffffff),
+            bubble_out_text: hex(0xffffff),
+            badge: hex(0x25d366),
+            on_badge: hex(0xffffff),
+            compact: false,
+        },
+        // Warm cream light, deep green accent.
+        ThemeChoice::Sand => Pal {
+            dark: false,
+            panel: hex(0xfbf8f2),
+            header: hex(0xfbf8f2),
+            chat_bg: hex(0xf7f3ec),
+            bubble_in: hex(0xffffff),
+            bubble_out: hex(0xd6e8cb),
+            line: hex(0xe7dfd0),
+            text: hex(0x2e2a24),
+            dim: hex(0x857c6c),
+            accent: hex(0x1f6b4a),
+            on_accent: hex(0xffffff),
+            hover: hex(0xf0e9db),
+            selected: hex(0xebf2e4),
+            field: hex(0xf0e9db),
+            tick_read: hex(0x53bdeb),
+            danger: hex(0xc81e3a),
+            quote_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
+            system: hex(0xfbf8f2),
+            rail: hex(0xf2ece2),
+            window: hex(0xfbf8f2),
+            bubble_out_text: hex(0x2e2a24),
+            badge: hex(0x1f6b4a),
+            on_badge: hex(0xffffff),
+            compact: false,
+        },
+        ThemeChoice::Original => original_pal(true),
+    }
+}
+
+fn lerp_pal(a: Pal, b: Pal, t: f32) -> Pal {
+    let l = |x: Color32, y: Color32| x.lerp_to_gamma(y, t);
+    Pal {
+        dark: b.dark,
+        panel: l(a.panel, b.panel),
+        header: l(a.header, b.header),
+        chat_bg: l(a.chat_bg, b.chat_bg),
+        bubble_in: l(a.bubble_in, b.bubble_in),
+        bubble_out: l(a.bubble_out, b.bubble_out),
+        line: l(a.line, b.line),
+        text: l(a.text, b.text),
+        dim: l(a.dim, b.dim),
+        accent: l(a.accent, b.accent),
+        on_accent: l(a.on_accent, b.on_accent),
+        hover: l(a.hover, b.hover),
+        selected: l(a.selected, b.selected),
+        field: l(a.field, b.field),
+        tick_read: l(a.tick_read, b.tick_read),
+        danger: l(a.danger, b.danger),
+        quote_bg: l(a.quote_bg, b.quote_bg),
+        system: l(a.system, b.system),
+        rail: l(a.rail, b.rail),
+        window: l(a.window, b.window),
+        bubble_out_text: l(a.bubble_out_text, b.bubble_out_text),
+        badge: l(a.badge, b.badge),
+        on_badge: l(a.on_badge, b.on_badge),
+        compact: b.compact,
+    }
+}
+
+/// Current palette. `dark` is egui's resolved brightness, used only by
+/// Original; named themes ignore it. Crossfades for 180 ms after a switch.
+pub fn pal(dark: bool) -> Pal {
+    LAST_DARK.store(dark as u8, Ordering::Relaxed);
+    let target = match choice() {
+        ThemeChoice::Original => original_pal(dark),
+        c => named_pal(c),
+    };
+    let mut fade = FADE.lock().unwrap();
+    if let Some((from, started)) = *fade {
+        let t = started.elapsed().as_secs_f32() / 0.18;
+        if t >= 1.0 {
+            *fade = None;
+        } else {
+            return lerp_pal(from, target, crate::motion::ease_out(t));
+        }
+    }
+    target
 }
 
 /// Colors WhatsApp uses for sender names in groups.
@@ -140,6 +431,9 @@ pub fn name_color(key: &str, dark: bool) -> Color32 {
 
 /// Avatar background for a chat without a picture.
 pub fn avatar_color(key: &str) -> Color32 {
+    if choice() == ThemeChoice::Mono {
+        return hex(0x3f3f46);
+    }
     const C: [u32; 10] = [0x6b7c85, 0x00a884, 0x53bdeb, 0xd88deb, 0xfc9775, 0x7f66ff, 0x42c7b8, 0xe26ab6, 0xa5b337, 0xffbc38];
     let h = key.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
     hex(C[h as usize % C.len()])
@@ -235,11 +529,11 @@ pub fn setup_style(ctx: &egui::Context) {
             s.spacing.scroll = egui::style::ScrollStyle::floating();
             let v = &mut s.visuals;
             v.panel_fill = p.panel;
-            v.window_fill = if p.dark { hex(0x233138) } else { hex(0xffffff) };
+            v.window_fill = p.window;
             v.extreme_bg_color = p.field;
             v.faint_bg_color = p.hover;
-            v.hyperlink_color = if p.dark { hex(0x53bdeb) } else { hex(0x027eb5) };
-            v.selection.bg_fill = if p.dark { hex(0x0a5a4a) } else { hex(0xb8e6d6) };
+            v.hyperlink_color = p.tick_read;
+            v.selection.bg_fill = p.selected;
             v.selection.stroke = Stroke::new(1.0, p.accent);
             v.text_cursor.stroke = Stroke::new(2.0, p.accent);
             v.window_corner_radius = CornerRadius::same(10);
@@ -273,5 +567,50 @@ pub fn setup_style(ctx: &egui::Context) {
             v.widgets.open.weak_bg_fill = p.hover;
             v.widgets.open.fg_stroke.color = p.text;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_choices_round_trip_and_default_original() {
+        for c in ThemeChoice::ALL {
+            assert_eq!(ThemeChoice::from_key(c.key()), c);
+        }
+        assert_eq!(ThemeChoice::from_key(""), ThemeChoice::Original);
+        assert_eq!(ThemeChoice::from_key("nope"), ThemeChoice::Original);
+        assert_eq!(ThemeChoice::ALL[0], ThemeChoice::Original);
+        assert_eq!(ThemeChoice::Original.fixed_dark(), None);
+        assert_eq!(ThemeChoice::Sand.fixed_dark(), Some(false));
+        assert_eq!(ThemeChoice::Mono.fixed_dark(), Some(false));
+    }
+
+    #[test]
+    fn named_palettes_are_readable() {
+        // Text must contrast with panel and outgoing bubble in every theme.
+        fn lum(c: Color32) -> f32 {
+            let f = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        }
+        fn ratio(a: Color32, b: Color32) -> f32 {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+        for c in ThemeChoice::ALL {
+            let p = match c {
+                ThemeChoice::Original => original_pal(true),
+                c => named_pal(c),
+            };
+            assert!(ratio(p.text, p.panel) > 4.5, "{c:?} text/panel");
+            assert!(ratio(p.bubble_out_text, p.bubble_out) > 4.5, "{c:?} bubble");
+            assert!(ratio(p.on_badge, p.badge) > 2.5, "{c:?} badge");
+        }
+        let light = original_pal(false);
+        assert!(ratio(light.text, light.panel) > 4.5);
     }
 }

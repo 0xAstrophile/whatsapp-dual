@@ -678,10 +678,14 @@ impl Settings {
     }
     fn apply(&self, ctx: &egui::Context) {
         crate::audio::set_media_volume(self.media_volume);
-        ctx.set_theme(match self.theme.as_str() {
-            "light" => egui::ThemePreference::Light,
-            "dark" => egui::ThemePreference::Dark,
-            _ => egui::ThemePreference::System,
+        ctx.set_theme(match theme::choice().fixed_dark() {
+            Some(true) => egui::ThemePreference::Dark,
+            Some(false) => egui::ThemePreference::Light,
+            None => match self.theme.as_str() {
+                "light" => egui::ThemePreference::Light,
+                "dark" => egui::ThemePreference::Dark,
+                _ => egui::ThemePreference::System,
+            },
         });
     }
 }
@@ -3615,12 +3619,29 @@ impl App {
             ui.separator();
             ui.label(egui::RichText::new("Theme").font(font(12.5)).color(pal.dim));
             let mut changed = false;
-            for (k, label) in [("system", "Same as Windows"), ("light", "Light"), ("dark", "Dark")] {
-                let on = self.settings.theme == k || (k == "system" && self.settings.theme.is_empty());
-                if ui.radio(on, label).clicked() {
-                    self.settings.theme = k.to_string();
-                    changed = true;
+            for c in theme::ThemeChoice::ALL {
+                if ui.radio(theme::choice() == c, c.label()).clicked() && theme::set_choice(c) {
+                    theme::setup_style(ui.ctx());
+                    self.settings.apply(ui.ctx());
+                    // Global choice lives at the data root (accounts/<id> is
+                    // this account's folder); MultiApp also saves it.
+                    if let Some(root) = self.data_dir.parent().and_then(|p| p.parent()) {
+                        theme::save_choice(root);
+                    }
+                    ui.ctx().request_repaint();
                 }
+            }
+            if theme::choice() == theme::ThemeChoice::Original {
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    for (k, label) in [("system", "Windows"), ("light", "Light"), ("dark", "Dark")] {
+                        let on = self.settings.theme == k || (k == "system" && self.settings.theme.is_empty());
+                        if ui.radio(on, label).clicked() {
+                            self.settings.theme = k.to_string();
+                            changed = true;
+                        }
+                    }
+                });
             }
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Zoom").font(font(14.0)).color(pal.text));
@@ -3770,7 +3791,7 @@ impl App {
                 let resp = ui.interact(cr, self.eid(("chip", label)), Sense::click());
                 let on = self.filter == f;
                 let ton = ease(ui.ctx().animate_bool_with_time(self.eid(("chip-on", label)), on, anim_secs(0.16)));
-                let (on_bg, on_fg) = (if pal.dark { theme::hex(0x0a332c) } else { theme::hex(0xd9fdd3) }, if pal.dark { theme::hex(0x25d366) } else { theme::hex(0x008069) });
+                let (on_bg, on_fg) = (pal.selected, pal.accent);
                 let off_bg = pal.field.lerp_to_gamma(pal.selected, hov(ui, &resp));
                 let (bg, fg) = (off_bg.lerp_to_gamma(on_bg, ton), pal.dim.lerp_to_gamma(on_fg, ton));
                 ui.painter().rect_filled(cr, 16.0, bg);
@@ -3836,7 +3857,7 @@ impl App {
             child.painter().text(pos2(list.center().x, list.top() + 60.0), Align2::CENTER_CENTER, t, font(14.0), pal.dim);
             return;
         }
-        let row_h = 72.0;
+        let row_h = if pal.compact { 60.0 } else { 72.0 };
         egui::ScrollArea::vertical().id_salt("chatlist").auto_shrink([false, false]).show_rows(&mut child, row_h, ids.len(), |ui, range| {
             let first = range.start;
             let layer = ui.layer_id();
@@ -4037,24 +4058,25 @@ impl App {
         let unread_n = chat.unread;
         let ts = chat.sort_ts();
 
-        let av = Rect::from_center_size(pos2(inner.left() + 8.0 + 25.0, r.center().y), vec2(49.0, 49.0));
+        let av_d = if pal.compact { 42.0 } else { 49.0 };
+        let av = Rect::from_center_size(pos2(inner.left() + 8.0 + av_d / 2.0, r.center().y), vec2(av_d, av_d));
         self.draw_avatar(ui, av, id, &name);
         let p = ui.painter();
         let x0 = av.right() + 14.0;
         let right = inner.right() - 12.0;
         // time
         let time = if ts > 0 { fmt_list_time(ts) } else { String::new() };
-        let tcol = if unread && !muted { theme::hex(0x25d366) } else { pal.dim };
+        let tcol = if unread && !muted { pal.badge } else { pal.dim };
         let tg = p.layout_no_wrap(time, font(12.0), tcol);
         let tw = tg.size().x;
-        p.galley(pos2(right - tw, r.top() + 17.0), tg, tcol);
+        p.galley(pos2(right - tw, r.top() + row_h * 0.24), tg, tcol);
         // name
         let ng = bidi::galley(p, &name, font(16.5), pal.text, (right - tw - 8.0 - x0).max(10.0), 1);
-        put(p, ng, x0, r.top() + 13.0, pal.text);
+        put(p, ng, x0, r.top() + row_h * 0.18, pal.text);
         // second line: icons on the right; hovering slides in a ⌄ that opens the chat's menu
         let menu_open = resp.context_menu_opened();
         let hk = ease(ui.ctx().animate_bool_with_time(self.eid(("row-menu", id)), ui.rect_contains_pointer(r) || menu_open, anim_secs(0.12)));
-        let y2 = r.top() + 47.0;
+        let y2 = r.top() + row_h * 0.65;
         let mut rx = right - 24.0 * hk;
         let mut chev_clicked = false;
         if hk > 0.0 {
@@ -4069,20 +4091,20 @@ impl App {
         let badge_k = pop_on_change(ui.ctx(), self.eid(("badge", id)), if unread { unread_n as u64 + 1 } else { 0 });
         if unread {
             let label = if unread_n > 0 { unread_n.min(999).to_string() } else { String::new() };
-            let g = p.layout_no_wrap(label, bold(12.0), pal.on_accent);
+            let g = p.layout_no_wrap(label, bold(12.0), pal.on_badge);
             let bw = (g.size().x + 10.0).max(20.0);
             let br = Rect::from_center_size(pos2(rx - bw / 2.0, y2), vec2(bw, 20.0));
-            let col = if muted { pal.dim } else { theme::hex(0x25d366) };
+            let col = if muted { pal.dim } else { pal.badge };
             let k = badge_k;
             if k < 1.0 {
                 let label = if unread_n > 0 { unread_n.min(999).to_string() } else { String::new() };
-                let gk = p.layout_no_wrap(label, bold(12.0 * k), pal.on_accent);
+                let gk = p.layout_no_wrap(label, bold(12.0 * k), pal.on_badge);
                 let bk = Rect::from_center_size(br.center(), br.size() * k);
                 p.rect_filled(bk, 10.0 * k, col);
-                p.galley(bk.center() - gk.size() / 2.0, gk, pal.on_accent);
+                p.galley(bk.center() - gk.size() / 2.0, gk, pal.on_badge);
             } else {
                 p.rect_filled(br, 10.0, col);
-                p.galley(br.center() - g.size() / 2.0, g, pal.on_accent);
+                p.galley(br.center() - g.size() / 2.0, g, pal.on_badge);
             }
             rx = br.left() - 6.0;
         }
@@ -4098,9 +4120,9 @@ impl App {
         let avail = (rx - 6.0 - x).max(10.0);
         if let Some((who, _)) = typing {
             let t = if is_group { format!("{} is typing…", self.store.person_name(&who).trim_start_matches("~ ")) } else { "typing…".to_string() };
-            p.text(pos2(x, y2), Align2::LEFT_CENTER, t, font(14.0), theme::hex(0x25d366));
+            p.text(pos2(x, y2), Align2::LEFT_CENTER, t, font(14.0), pal.accent);
         } else if let Some(d) = self.drafts.get(id).filter(|d| !selected && !d.trim().is_empty()) {
-            let col = theme::hex(if pal.dark { 0x25d366 } else { 0x008069 });
+            let col = pal.accent;
             let g = p.layout_no_wrap("Draft:".into(), font(14.0), col);
             let gw = g.size().x + 5.0;
             p.galley(pos2(x, y2 - g.size().y / 2.0), g, col);
@@ -4260,7 +4282,7 @@ impl App {
             put(p, ng, tx, y, pal.text);
         } else {
             put(p, ng, tx, head.top() + 9.0, pal.text);
-            let col = if typing.is_some() { theme::hex(0x25d366) } else { pal.dim };
+            let col = if typing.is_some() { pal.accent } else { pal.dim };
             let sg = bidi::galley(p, &sub, font(13.0), col, (head.right() - 80.0 - tx).max(10.0), 1);
             put(p, sg, tx, head.top() + 33.0, col);
         }
@@ -5479,8 +5501,8 @@ impl App {
         let pad = vec2(9.0, 6.0);
         let inner_max = maxw - pad.x * 2.0;
         let p = ui.painter().clone();
-        let text_col = pal.text;
-        let meta_col = if m.from_me && !pal.dark { theme::hex(0x667781) } else { pal.dim };
+        let text_col = if m.from_me { pal.bubble_out_text } else { pal.text };
+        let meta_col = if m.from_me { pal.bubble_out_text.gamma_multiply(0.75) } else { pal.dim };
 
         // ---- measure
         let sender_name = (is_group && !m.from_me && first && m.kind != Kind::System).then(|| self.store.person_name(&m.sender));

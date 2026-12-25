@@ -474,6 +474,10 @@ fn collect_backup_files(root: &Path) -> VResult<Vec<BackupFile>> {
         Some(bytes) => push("accounts.json", bytes),
         None => return err("accounts.json tidak ditemukan; belum ada akun untuk dibackup"),
     }
+    // Global theme choice rides along when present (older backups lack it).
+    if let Some(bytes) = read_secure(&root.join("theme.json"))? {
+        push("theme.json", bytes);
+    }
     for dir in account_dirs(root) {
         let Some(id) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -547,7 +551,7 @@ pub fn export_backup(root: &Path, dest: &Path, password: &str) -> VResult<usize>
 }
 
 fn valid_backup_path(path: &str) -> bool {
-    if path == "accounts.json" {
+    if path == "accounts.json" || path == "theme.json" {
         return true;
     }
     let parts: Vec<&str> = path.split('/').collect();
@@ -653,7 +657,11 @@ pub fn apply_pending_restore(root: &Path) -> VResult<bool> {
 
     // Move current sensitive data aside.
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for name in ["accounts", "accounts.json", "accounts.json.dpapi"] {
+    let mut aside = vec!["accounts", "accounts.json", "accounts.json.dpapi"];
+    if staging.join("theme.json").exists() {
+        aside.extend(["theme.json", "theme.json.dpapi"]);
+    }
+    for name in aside {
         let from = root.join(name);
         if from.exists() {
             let to = backup_dir.join(name);
@@ -667,6 +675,10 @@ pub fn apply_pending_restore(root: &Path) -> VResult<bool> {
     let apply = |root: &Path, staging: &Path| -> VResult<()> {
         std::fs::rename(staging.join("accounts.json"), root.join("accounts.json"))
             .map_err(|e| e.to_string())?;
+        if staging.join("theme.json").exists() {
+            std::fs::rename(staging.join("theme.json"), root.join("theme.json"))
+                .map_err(|e| e.to_string())?;
+        }
         if staging.join("accounts").exists() {
             std::fs::rename(staging.join("accounts"), root.join("accounts"))
                 .map_err(|e| e.to_string())?;
