@@ -24,15 +24,11 @@
 
 ![WhatsApp Dual main window](docs/screenshots/screenshot-main.png)
 
-*Clean main view with the hamburger menu; BBM-style D/R status boxes in the chat.*
+*Clean main view with the hamburger menu and classic WhatsApp ticks.*
 
 ![Telegram-style drawer](docs/screenshots/screenshot-drawer.png)
 
 *Telegram-style drawer: switch accounts, backup, restore, update, themes, settings.*
-
-![BBM-style status boxes](docs/screenshots/screenshot-bbm.png)
-
-*Delivered and read as blue D and green R boxes, like BBM.*
 
 ![Soft Sand theme](docs/screenshots/screenshot-theme-sand.png)
 
@@ -145,7 +141,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 ## Features
 
 **Chatting**
-- **Conversations:** bubbles with the time and BBM-style clock/check/D/R status boxes, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, color emoji (also inside Hebrew/Arabic text), clickable links with preview cards (title, description and picture), and a preview of a link you're typing that goes out with the message, like on the phone.
+- **Conversations:** bubbles with the time and ✓ / ✓✓ / blue ✓✓ ticks, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, color emoji (also inside Hebrew/Arabic text), clickable links with preview cards (title, description and picture), and a preview of a link you're typing that goes out with the message, like on the phone.
 - **Send:** text (Enter sends, Shift+Enter adds a line), emoji, **reply** (double-click a message or right-click → Reply), **react**, **edit** (your messages, 15 minutes), **delete for everyone**, and **photos and files**: the **+** button, **Ctrl+V** (a copied image or screenshot, or files copied in Explorer) or **drag and drop** onto the window. A preview opens first, where you can add a caption; Enter sends. Photos go as photos, MP4 videos as videos that play in WhatsApp (with a preview frame, length and size), anything else as a document.
 - **Voice messages:** play them in the chat with a waveform you can click to jump, and 1× / 1.5× / 2× speed (faster, but not higher-pitched). With the message box empty, the send button becomes a microphone: click it to **record** one, then send (Enter) or throw it away (Esc).
 - **Polls:** see the options, live vote counts and who voted (hover an option), and click to vote. **+** → *Poll* creates one, with one or several answers allowed.
@@ -165,7 +161,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 
 **Your chats**
 - **Drafts:** text you haven't sent stays in its chat, shows in the chat list and is kept when you restart.
-- **Chat list** like WhatsApp Web: pinned chats on top, unread badges, muted and pinned icons, BBM-style D/R status boxes and a preview of the last message or reaction, *typing…*, an **Archived** folder, the **All / Unread / Groups** filters and search.
+- **Chat list** like WhatsApp Web: pinned chats on top, unread badges, muted and pinned icons, read ticks and a preview of the last message or reaction, *typing…*, an **Archived** folder, the **All / Unread / Groups** filters and search.
 - **New chat:** the pencil button next to ⋯ lists your contacts; search by name or number, or start a **new group**.
 - **Unlimited pins:** right-click a chat → *Pin chat*. Pins made here are kept on this computer, so there is no limit of 3; chats pinned on your phone show as pinned too. Unpinning one of those also unpins it on the phone. Right-click a pinned chat → *Move up* / *Move down* to put your pins in your own order.
 - **Archive and mute:** right-click a chat → *Archive chat* / *Mute notifications* (synced with your phone).
