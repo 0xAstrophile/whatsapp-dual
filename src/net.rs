@@ -184,6 +184,19 @@ pub struct Conn {
     /// cannot override the newest command (fast account switching).
     presence_gen: Arc<std::sync::atomic::AtomicU64>,
     typing_gen: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    /// Serializes connect/pause transitions: every transition task first
+    /// awaits the previous one, so a paused account's client is fully shut
+    /// down (session DB released) before a resume builds a new one, even on
+    /// rapid account switching. `generation` makes superseded transitions
+    /// no-ops. Pause is a clean disconnect only — never a logout — so the
+    /// stored session survives and resume needs no QR scan.
+    control: Arc<Mutex<Control>>,
+}
+
+struct Control {
+    generation: u64,
+    paused: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Uploads media, waiting and trying again (2, 5 and 10 s later) when WhatsApp's media
@@ -258,11 +271,15 @@ fn now() -> i64 {
 }
 
 impl Conn {
+    /// `autostart`: false starts paused (background account with
+    /// pause-background on): no client, no connection, session untouched
+    /// until `resume`.
     pub fn start(
         account_id: AccountId,
         data_dir: PathBuf,
         tx: Sender<(AccountId, Net)>,
         wake: Arc<dyn Fn() + Send + Sync>,
+        autostart: bool,
     ) -> Conn {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -282,18 +299,49 @@ impl Conn {
             want_online: Arc::new(AtomicBool::new(false)),
             presence_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             typing_gen: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            control: Arc::new(Mutex::new(Control {
+                generation: 0,
+                paused: true,
+                task: None,
+            })),
         };
-        conn.connect();
+        if autostart {
+            conn.resume();
+        }
         conn
     }
 
-    fn connect(&self) {
+    /// Connect (or reconnect after a pause) with the stored session.
+    /// Messages that arrived while paused sync in as missed/history.
+    pub fn resume(&self) {
+        let (generation, previous) = {
+            let mut control = self.control.lock().unwrap();
+            if !control.paused {
+                return;
+            }
+            control.paused = false;
+            control.generation += 1;
+            (control.generation, control.task.take())
+        };
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         let slot = self.client.clone();
         let data_dir = self.data_dir.clone();
         let want_online = self.want_online.clone();
-        self.rt.spawn(async move {
+        let control = self.control.clone();
+        let account_id = self.account_id.clone();
+        let task = self.rt.spawn(async move {
+            // Never overlap the previous transition: a pause must have
+            // released the session DB before this connect reopens it.
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let current = |control: &Arc<Mutex<Control>>| {
+                control.lock().unwrap().generation == generation
+            };
+            if !current(&control) {
+                return; // superseded by a newer pause/resume
+            }
             let emit = {
                 let tx = tx.clone();
                 let wake = wake.clone();
@@ -306,7 +354,9 @@ impl Conn {
             let store = match SqliteStore::open(db.to_string_lossy().as_ref()).await {
                 Ok(s) => s,
                 Err(e) => {
-                    emit(Net::Error(format!("Can't open the session database: {e}")));
+                    if current(&control) {
+                        emit(Net::Error(format!("Can't open the session database: {e}")));
+                    }
                     return;
                 }
             };
@@ -323,14 +373,76 @@ impl Conn {
             let bot = match bot {
                 Ok(b) => b,
                 Err(e) => {
-                    emit(Net::Error(format!("Can't start: {e}")));
+                    if current(&control) {
+                        emit(Net::Error(format!("Can't start: {e}")));
+                    }
                     return;
                 }
             };
+            if !current(&control) {
+                // Paused again while building: shut this client down without
+                // ever connecting it (the pause task is queued behind us).
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    bot.client().shutdown(),
+                )
+                .await;
+                return;
+            }
+            log::info!("[{account_id}] connecting (generation {generation})");
             *slot.lock().unwrap() = Some(bot.client());
             let _ = bot.run().await;
-            emit(Net::Disconnected);
+            if current(&control) {
+                *slot.lock().unwrap() = None;
+                emit(Net::Disconnected);
+            }
         });
+        self.control.lock().unwrap().task = Some(task);
+    }
+
+    /// Cleanly disconnect without logging out: the session, chats and
+    /// linked-device slot all survive; `resume` reconnects with no QR.
+    /// In-flight sends get the client's graceful-shutdown flush; anything
+    /// still pending is retried with the same message id on reconnect.
+    pub fn pause(&self) {
+        let (generation, previous, client) = {
+            let mut control = self.control.lock().unwrap();
+            if control.paused {
+                return;
+            }
+            control.paused = true;
+            control.generation += 1;
+            (
+                control.generation,
+                control.task.take(),
+                self.client.lock().unwrap().take(),
+            )
+        };
+        self.want_online.store(false, Ordering::Relaxed);
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let control = self.control.clone();
+        let account_id = self.account_id.clone();
+        let task = self.rt.spawn(async move {
+            if let Some(client) = client {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.shutdown(),
+                )
+                .await;
+            }
+            if let Some(previous) = previous {
+                // The connect task ends once its client is shut down; the
+                // timeout only guards a wedged build/connect.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(15), previous).await;
+            }
+            log::info!("[{account_id}] paused (generation {generation})");
+            if control.lock().unwrap().generation == generation {
+                let _ = tx.send(Net::Disconnected);
+                wake();
+            }
+        });
+        self.control.lock().unwrap().task = Some(task);
     }
 
     fn client(&self) -> Option<Arc<Client>> {
@@ -1192,11 +1304,22 @@ impl Conn {
     }
 
     pub fn shutdown(self) {
-        if let Some(c) = self.client() {
-            self.rt.block_on(async move {
+        // Supersede any connect/pause transition, then wait for it so the
+        // session DB is released before callers delete or seal account data.
+        let (client, task) = {
+            let mut control = self.control.lock().unwrap();
+            control.paused = true;
+            control.generation += 1;
+            (self.client.lock().unwrap().take(), control.task.take())
+        };
+        self.rt.block_on(async move {
+            if let Some(c) = client {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), c.shutdown()).await;
-            });
-        }
+            }
+            if let Some(task) = task {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+            }
+        });
         self.rt.shutdown_timeout(std::time::Duration::from_millis(500));
     }
 }

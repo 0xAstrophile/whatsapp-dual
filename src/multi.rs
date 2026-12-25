@@ -4,8 +4,12 @@
 //! connection, store, settings, drafts, search/filter state and data folder.
 //! `MultiApp` only owns the navigation drawer, routing of notification clicks,
 //! process-wide title/tray state, and add/rename/logout/remove operations.
-//! Background accounts keep running `logic()` so messages and notifications
-//! arrive, but only the selected account is drawn or may claim focus/presence.
+//! With pause-background on (the default), only the selected account is
+//! connected: background accounts are cleanly disconnected (never logged
+//! out), keep their session/chats, show a frozen unread badge, and sync
+//! what arrived when selected again. With it off, background accounts keep
+//! running `logic()` so messages and notifications arrive. Either way only
+//! the selected account is drawn or may claim focus/presence.
 
 use crate::accounts::{self, AccountId, AccountProfile, Registry};
 use crate::app::App;
@@ -51,6 +55,38 @@ enum Pending {
     Update,
     Settings,
     NightMode,
+    TogglePauseBackground,
+}
+
+/// Pause-background preference: stored globally in
+/// `pause-background.json` at the data root (DPAPI-sealed, in backups,
+/// like the theme choice). Default ON: only the active account stays
+/// connected. Turning it off restores the old all-accounts-live behavior.
+const PAUSE_PREF_FILE: &str = "pause-background.json";
+
+fn parse_pause_pref(bytes: &[u8]) -> bool {
+    // Anything unreadable keeps the default (on); only an explicit
+    // `"pause_background": false` turns it off.
+    let text = String::from_utf8_lossy(bytes);
+    !text.replace(' ', "").contains("\"pause_background\":false")
+}
+
+fn load_pause_pref(root: &std::path::Path) -> bool {
+    match crate::vault::read_secure(&root.join(PAUSE_PREF_FILE)) {
+        Ok(Some(bytes)) => parse_pause_pref(&bytes),
+        _ => true,
+    }
+}
+
+fn save_pause_pref(root: &std::path::Path, on: bool) {
+    let bytes = format!("{{\"pause_background\":{on}}}");
+    let _ = crate::vault::write_secure(&root.join(PAUSE_PREF_FILE), bytes.as_bytes());
+}
+
+/// The whole policy in one place: an account is paused exactly when the
+/// preference is on and it is not the active account.
+fn should_pause(pause_background: bool, index: usize, active: usize) -> bool {
+    pause_background && index != active
 }
 
 pub struct MultiApp {
@@ -74,6 +110,7 @@ pub struct MultiApp {
     saved_theme: theme::ThemeChoice,
     drawer_open: bool,
     drawer_theme_open: bool,
+    pause_background: bool,
 }
 
 
@@ -166,6 +203,12 @@ impl MultiApp {
         }
         let active = registry.active_index();
         let connect = registry_error.is_none();
+        // Demo may override via WHATSAPP_DUAL_PAUSE_BG=0 for screenshots.
+        let pause_background = if demo {
+            std::env::var("WHATSAPP_DUAL_PAUSE_BG").map_or(true, |v| v != "0")
+        } else {
+            load_pause_pref(&root)
+        };
         // Process-wide notification identity + toast wake: owned here, once.
         if connect && (!demo || std::env::args().any(|a| a == "--notify")) {
             crate::sys::register_notifications();
@@ -191,6 +234,8 @@ impl MultiApp {
                     i == active && connect,
                     true,
                     connect,
+                    // Startup connects only the active account.
+                    should_pause(pause_background, i, active),
                 )
             })
             .collect();
@@ -243,6 +288,7 @@ impl MultiApp {
             saved_theme: theme::choice(),
             drawer_open: demo && std::env::args().any(|a| a == "--drawer"),
             drawer_theme_open: false,
+            pause_background,
         };
         if connect {
             // Quiet is process-wide; seed it from the active account, then
@@ -293,6 +339,22 @@ impl MultiApp {
         }
     }
 
+    /// Applies the pause-background policy to every account: background
+    /// accounts pause first, then the active one resumes, so at most one
+    /// account is ever on its way up. Idempotent; safe after any
+    /// switch/add/remove/toggle.
+    fn apply_pause_policy(&mut self) {
+        let active = self.active;
+        for (i, app) in self.apps.iter_mut().enumerate() {
+            if i != active {
+                app.set_paused(should_pause(self.pause_background, i, active));
+            }
+        }
+        if let Some(app) = self.apps.get_mut(active) {
+            app.set_paused(false);
+        }
+    }
+
     fn switch_to(&mut self, ctx: &egui::Context, id: &AccountId) {
         let Some(next) = self.index_of(id) else {
             return;
@@ -309,6 +371,9 @@ impl MultiApp {
         // their chat explicitly after switching).
         self.apps[next].close_open_chat();
         self.apps[next].set_selected(ctx, true);
+        // Old account disconnects (not logout), new one reconnects and
+        // syncs what arrived while it was paused.
+        self.apply_pause_policy();
         self.registry.active = id.clone();
         if !self.demo && self.registry_error.is_none() {
             if let Err(e) = accounts::save_registry(&self.root, &self.registry) {
@@ -387,14 +452,15 @@ impl MultiApp {
                 "account added; waiting for QR pairing",
             );
         }
-        // The new account becomes primary/selected so its QR is shown. Every
-        // existing App/Conn stays alive in the background.
+        // The new account becomes primary/selected so its QR is shown.
+        // Existing accounts pause or stay live per the pause policy.
         self.apps.push(App::new_account(
-            ctx, self.demo, &profile, dir, true, false, true,
+            ctx, self.demo, &profile, dir, true, false, true, false,
         ));
         self.active = self.apps.len() - 1;
         let active = self.active;
         self.apps[active].set_selected(ctx, true);
+        self.apply_pause_policy();
         self.apply_background(ctx, true);
         ctx.request_repaint();
     }
@@ -531,7 +597,9 @@ impl MultiApp {
             ctx.request_repaint();
         }
         // If a background account was removed, the active account's
-        // focus/presence state is deliberately left alone.
+        // focus/presence state is deliberately left alone. The new active
+        // account (if the removed one was active) resumes from pause.
+        self.apply_pause_policy();
         self.apply_background(ctx, true);
     }
 
@@ -545,13 +613,15 @@ impl MultiApp {
         let primary = self.registry.active == profile.id;
         let dir = accounts::account_dir(&self.root, &profile.id);
         accounts::unmark_removed(&dir);
-        let app = App::new_account(ctx, self.demo, &profile, dir, primary, false, true);
+        let paused = self.pause_background && !primary;
+        let app = App::new_account(ctx, self.demo, &profile, dir, primary, false, true, paused);
         let at = index.min(self.apps.len());
         self.apps.insert(at, app);
         self.active = self.index_of(&self.registry.active).unwrap_or(0);
         if primary {
             self.apps[at].set_selected(ctx, true);
         }
+        self.apply_pause_policy();
         self.apply_background(ctx, true);
     }
 
@@ -652,6 +722,16 @@ impl MultiApp {
                 let dark = theme::pal(ctx.global_style().visuals.dark_mode).dark;
                 let active = self.active;
                 self.apps[active].toggle_night_mode(ctx, dark);
+            }
+            Pending::TogglePauseBackground => {
+                self.pause_background = !self.pause_background;
+                if !self.demo {
+                    save_pause_pref(&self.root, self.pause_background);
+                }
+                // Off: every account reconnects and notifies again.
+                // On: background accounts pause right away.
+                self.apply_pause_policy();
+                ctx.request_repaint();
             }
         }
     }
@@ -817,6 +897,7 @@ impl MultiApp {
             unread: usize,
             connected: bool,
             ready: bool,
+            paused: bool,
             avatar: Option<egui::TextureHandle>,
         }
         let entries: Vec<Entry> = self
@@ -830,9 +911,11 @@ impl MultiApp {
                 unread: app.unread_chats(),
                 connected: app.is_connected(),
                 ready: app.is_ready(),
+                paused: app.is_paused(),
                 avatar: app.own_avatar(),
             })
             .collect();
+        let pause_background = self.pause_background;
         let active = self.active;
         let account_count = self.registry.accounts.len();
         let can_edit = self.registry_error.is_none();
@@ -906,7 +989,17 @@ impl MultiApp {
                         ui.painter().rect_filled(row, CornerRadius::same(12), pal.hover);
                     }
                     draw_avatar(ui, pos2(row.left() + 30.0, row.center().y), 19.0, e.avatar.as_ref(), &e.initials, e.id.as_str());
-                    let status = if e.connected {
+                    if e.paused {
+                        // dim the avatar; the row stays clickable to resume
+                        ui.painter().circle_filled(
+                            pos2(row.left() + 30.0, row.center().y),
+                            19.0,
+                            pal.rail.gamma_multiply(0.55),
+                        );
+                    }
+                    let status = if e.paused {
+                        pal.dim
+                    } else if e.connected {
                         theme::hex(0x25d366)
                     } else if e.ready {
                         theme::hex(0xf0b232)
@@ -920,8 +1013,17 @@ impl MultiApp {
                         Align2::LEFT_CENTER,
                         &e.label,
                         if selected { bold(15.0) } else { font(15.0) },
-                        pal.text,
+                        if e.paused { pal.dim } else { pal.text },
                     );
+                    if e.paused {
+                        ui.painter().text(
+                            pos2(row.right() - if e.unread > 0 { 52.0 } else { 14.0 }, row.center().y),
+                            Align2::RIGHT_CENTER,
+                            "Paused",
+                            font(12.5),
+                            pal.dim,
+                        );
+                    }
                     if e.unread > 0 {
                         let text = if e.unread > 99 { "99+".into() } else { e.unread.to_string() };
                         let g = ui.painter().layout_no_wrap(text, bold(11.0), pal.on_badge);
@@ -1069,6 +1171,32 @@ impl MultiApp {
                     if resp.clicked() {
                         pending = Some(Pending::NightMode);
                     }
+                    y += 46.0;
+                }
+                // Pause background accounts toggle (always visible)
+                {
+                    let row = Rect::from_min_size(pos2(panel.left() + 10.0, y), vec2(w - 20.0, 44.0));
+                    let resp = ui
+                        .interact(row, Id::new("drawer-pause-bg"), Sense::click())
+                        .on_hover_text(
+                            "Only the active account stays connected. Paused accounts keep their session and chats, show their last unread badge, and sync when opened. No notifications from paused accounts.",
+                        );
+                    if resp.hovered() {
+                        ui.painter().rect_filled(row, CornerRadius::same(10), pal.hover);
+                    }
+                    ui.painter().text(pos2(row.left() + 22.0, row.center().y), Align2::CENTER_CENTER, "\u{E769}", font(16.0), pal.dim);
+                    ui.painter().text(pos2(row.left() + 50.0, row.center().y), Align2::LEFT_CENTER, "Pause background accounts", font(13.0), pal.text);
+                    let on = pause_background;
+                    let sw = Rect::from_center_size(pos2(row.right() - 30.0, row.center().y), vec2(36.0, 22.0));
+                    ui.painter().rect_filled(sw, 11.0, if on { pal.accent } else { pal.field });
+                    ui.painter().circle_filled(
+                        pos2(if on { sw.right() - 11.0 } else { sw.left() + 11.0 }, sw.center().y),
+                        8.0,
+                        Color32::WHITE,
+                    );
+                    if resp.clicked() {
+                        pending = Some(Pending::TogglePauseBackground);
+                    }
                 }
 
                 // version at the bottom
@@ -1102,6 +1230,7 @@ impl MultiApp {
         };
         let pal = theme::pal(ctx.global_style().visuals.dark_mode);
         let screen = ctx.content_rect();
+        let pause_background = self.pause_background;
         let mut keep = None;
         let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
 
@@ -1161,7 +1290,11 @@ impl MultiApp {
                                 ui.add_space(8.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Akun yang sudah login tetap jalan. Setelah ini, scan QR dari WhatsApp di HP untuk nomor berikutnya.",
+                                        if pause_background {
+                                            "Akun lain akan pause selama akun baru ini dibuka (tidak logout, sesi tetap). Scan QR dari WhatsApp di HP untuk nomor berikutnya."
+                                        } else {
+                                            "Akun yang sudah login tetap jalan. Setelah ini, scan QR dari WhatsApp di HP untuk nomor berikutnya."
+                                        },
                                     )
                                     .font(font(13.5))
                                     .color(pal.dim),
@@ -1614,6 +1747,10 @@ impl backend::App for MultiApp {
             }
         }
 
+        // Pause invariant, re-asserted every frame (idempotent): exactly
+        // the active account may be connected when the preference is on.
+        self.apply_pause_policy();
+
         // Active account first with a full event budget; background
         // accounts get a smaller budget so history sync cannot starve it.
         let active = self.active;
@@ -1749,5 +1886,34 @@ impl backend::App for MultiApp {
         if !self.demo && self.registry_error.is_none() {
             let _ = accounts::save_registry(&self.root, &self.registry);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_policy_only_active_stays_live() {
+        // Preference on: every non-active account pauses.
+        assert!(!should_pause(true, 0, 0));
+        assert!(should_pause(true, 1, 0));
+        assert!(should_pause(true, 0, 1));
+        assert!(!should_pause(true, 1, 1));
+        assert!(should_pause(true, 8, 3));
+        // Preference off: old behavior, nobody pauses.
+        assert!(!should_pause(false, 0, 0));
+        assert!(!should_pause(false, 1, 0));
+        assert!(!should_pause(false, 8, 3));
+    }
+
+    #[test]
+    fn pause_pref_defaults_on() {
+        assert!(parse_pause_pref(b"{\"pause_background\":true}"));
+        assert!(!parse_pause_pref(b"{\"pause_background\":false}"));
+        assert!(!parse_pause_pref(b"{ \"pause_background\" : false }"));
+        assert!(parse_pause_pref(b""));
+        assert!(parse_pause_pref(b"not json"));
+        assert!(parse_pause_pref(b"{}"));
     }
 }

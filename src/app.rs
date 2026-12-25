@@ -242,6 +242,14 @@ pub struct App {
     /// accounts still run logic/notifications, but never claim window focus,
     /// paste/drop input, zoom, or online presence.
     selected: bool,
+    /// Paused background account (pause-background on): cleanly
+    /// disconnected, session/chats intact, no notifications, badge frozen
+    /// at its last value. Resumes automatically when selected.
+    paused: bool,
+    /// Logout was requested while this account was paused/connecting; it
+    /// runs as soon as the connection is up so the server deregistration
+    /// is attempted instead of only wiping the local session.
+    logout_when_connected: Option<Instant>,
     /// A MultiApp account dialog is open: no paste/drop/zoom/shortcuts.
     input_blocked: bool,
     conn: Option<Conn>,
@@ -858,7 +866,9 @@ fn qr_texture(ctx: &egui::Context, account_id: &AccountId, code: &str) -> Option
 impl App {
     /// `selected`: shown in the switcher. `initial`: constructed at startup
     /// (test/demo CLI args apply only then). `connect`: false when the
-    /// registry failed to load and the app must fail closed.
+    /// registry failed to load and the app must fail closed. `paused`:
+    /// background account under pause-background — constructed without
+    /// connecting at all.
     /// Process-wide state (quiet, tray, autostart, notifications identity)
     /// is owned by MultiApp, never by this constructor.
     pub fn new_account(
@@ -869,6 +879,7 @@ impl App {
         selected: bool,
         initial: bool,
         connect: bool,
+        paused: bool,
     ) -> App {
         theme::setup_fonts(ctx);
         theme::setup_style(ctx);
@@ -882,7 +893,7 @@ impl App {
         let conn = if demo || !connect {
             None
         } else {
-            Some(Conn::start(profile.id.clone(), data_dir.clone(), raw_tx, wake.clone()))
+            Some(Conn::start(profile.id.clone(), data_dir.clone(), raw_tx, wake.clone(), !paused))
         };
         let demo_toast = demo && initial && std::env::args().any(|a| a == "--notify");
         if demo_toast {
@@ -931,6 +942,8 @@ impl App {
             account_label: profile.label.clone(),
             data_dir,
             selected,
+            paused,
+            logout_when_connected: None,
             input_blocked: false,
             conn,
             tx,
@@ -939,9 +952,9 @@ impl App {
             demo,
             store,
             phase: if ready { Phase::Ready } else { Phase::Starting },
-            connected: demo,
+            connected: demo && !paused,
             syncing: None,
-            offline_since: (!demo).then(Instant::now),
+            offline_since: (!demo && !paused).then(Instant::now),
             open,
             search: if demo && initial { std::env::args().skip_while(|a| a != "--search").nth(1).unwrap_or_default() } else { String::new() },
             search_cache: None,
@@ -1099,7 +1112,50 @@ impl App {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.connected
+        self.connected && !self.paused
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pause/resume this account's connection (pause-background policy,
+    /// owned by MultiApp). Pause is a clean disconnect, never a logout:
+    /// session and chats stay, the unread badge freezes, no notifications
+    /// fire, and resume reconnects and syncs what arrived meanwhile.
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.online = false;
+            if let Some((chat, _)) = self.typing_sent.take() {
+                if let Some(conn) = &self.conn {
+                    conn.typing(chat, false);
+                }
+            }
+            if let Some(conn) = &self.conn {
+                conn.pause();
+            }
+            self.connected = false;
+            self.syncing = None;
+            self.offline_since = None;
+            if !self.demo {
+                self.save_now();
+            }
+            log::info!("[{}] account paused", self.account_id);
+        } else {
+            if self.demo {
+                self.connected = true;
+            } else {
+                self.offline_since = Some(Instant::now());
+                if let Some(conn) = &self.conn {
+                    conn.resume();
+                }
+            }
+            log::info!("[{}] account resumed", self.account_id);
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1144,14 +1200,32 @@ impl App {
         }
         crate::sys::purge_toasts(&self.account_id);
         let started = self.conn.as_ref().is_some_and(|c| c.logout());
-        if !started {
-            // No live client (startup/reconnect/unpaired): remove the local
-            // session now and say plainly the phone may still list it.
-            self.notice(
-                "Session lokal akun ini dihapus. Kalau linked device masih muncul di HP, hapus dari WhatsApp di HP.",
-            );
-            self.restart_fresh();
+        if started {
+            self.logout_when_connected = None;
+            return;
         }
+        if self.is_ready() && self.logout_when_connected.is_none() {
+            // Paused or still connecting (logout from the drawer resumes
+            // the account first): wait for the connection so the server
+            // deregistration is attempted, instead of only wiping local
+            // data and leaving the linked device listed on the phone.
+            self.logout_when_connected = Some(Instant::now());
+            self.set_paused(false);
+            self.notice(format!(
+                "Menyambungkan {} dulu untuk logout…",
+                self.account_label
+            ));
+            return;
+        }
+        if self.logout_when_connected.is_some() {
+            return; // already waiting; logic falls back after a timeout
+        }
+        // No live client and not paired: remove the local session now and
+        // say plainly the phone may still list it.
+        self.notice(
+            "Session lokal akun ini dihapus. Kalau linked device masih muncul di HP, hapus dari WhatsApp di HP.",
+        );
+        self.restart_fresh();
     }
 
     pub fn unread_chats(&self) -> usize {
@@ -1294,6 +1368,40 @@ impl App {
             conn.send_text(chat.clone(), id, text, None, vec![], None, ephemeral);
         }
         self.mark_chat_read(chat);
+    }
+
+    /// Re-sends an own message with the same id: nothing of it reached
+    /// WhatsApp, or the server ignores it as a repeat. Used by the manual
+    /// retry action and automatically for sends interrupted by a pause.
+    fn retry_send(&mut self, c: &str, id: &str) -> bool {
+        let Some(conn) = &self.conn else { return false };
+        let Some(ch) = self.store.chats.get(c) else { return false };
+        let Some(i) = ch.find(id) else { return false };
+        let m = ch.messages[i].clone();
+        let ephemeral = ch.ephemeral;
+        let md = m.media.clone().unwrap_or_default();
+        match m.kind {
+            Kind::Sticker if media::sticker_path(&self.data_dir, &md.hash).exists() => {
+                conn.send_sticker(c.to_string(), id.to_string(), md.hash.clone(), ephemeral)
+            }
+            Kind::Text => {
+                let quote = m.quote.clone().map(|q| {
+                    let mine = self.store.is_me(&self.store.canon(&q.sender));
+                    (q, mine)
+                });
+                conn.send_text(c.to_string(), id.to_string(), m.text.clone(), quote, m.mentions.clone(), m.link.clone(), ephemeral);
+            }
+            _ if md.local.as_ref().is_some_and(|p| p.exists()) && m.kind != Kind::Voice => {
+                conn.send_file(c.to_string(), id.to_string(), md.local.clone().unwrap(), m.text.clone(), ephemeral);
+            }
+            _ => return false,
+        }
+        self.pending_sends.insert(id.to_string());
+        if let Some(m) = self.store.chats.get_mut(c).and_then(|ch| ch.find(id).map(|i| &mut ch.messages[i])) {
+            m.status = Status::Pending;
+        }
+        self.store.dirty = true;
+        true
     }
 
     pub fn open_chat_from_notification(&mut self, chat: String) {
@@ -1442,13 +1550,47 @@ impl App {
     fn handle(&mut self, ctx: &egui::Context, n: Net) {
         match n {
             Net::Qr(code) => {
+                if self.paused {
+                    return; // stale pairing event from before the pause
+                }
                 if let Some(tex) = qr_texture(ctx, &self.account_id, &code) {
                     self.phase = Phase::Pairing { qr: Some((code, tex)) };
                 }
             }
             Net::QrExpired => self.phase = Phase::Expired,
             Net::Connected => {
+                if self.paused {
+                    // Stale event from before the pause; the account stays
+                    // disconnected until selected again.
+                    self.connected = false;
+                    return;
+                }
                 self.connected = true;
+                if self.logout_when_connected.take().is_some() {
+                    self.logout_account();
+                    return;
+                }
+                // Sends interrupted by a pause (or a crash) go out again
+                // with the same message id, so nothing is duplicated.
+                let interrupted: Vec<(String, String)> = self
+                    .store
+                    .chats
+                    .values()
+                    .flat_map(|c| {
+                        c.messages
+                            .iter()
+                            .filter(|m| {
+                                m.from_me
+                                    && m.status == Status::Pending
+                                    && !self.pending_sends.contains(&m.id)
+                            })
+                            .map(|m| (c.id.clone(), m.id.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                for (chat, id) in interrupted {
+                    self.retry_send(&chat, &id);
+                }
                 // stickers that failed last time get another try on each connection
                 self.sticker_fetching.clear();
                 self.offline_since = None;
@@ -1662,18 +1804,21 @@ impl App {
             }
             Net::Sent { chat, id, error } => {
                 self.pending_sends.remove(&id);
+                // A send cut off by pausing stays Pending and is retried
+                // with the same id on resume, instead of erroring.
+                let interrupted = error.is_some() && self.paused;
                 let chat = self.store.canon(&chat);
                 if let Some(c) = self.store.chats.get_mut(&chat) {
                     if let Some(i) = c.find(&id) {
                         let m = &mut c.messages[i];
-                        if error.is_some() {
+                        if error.is_some() && !interrupted {
                             m.status = Status::Error;
-                        } else if m.status < Status::Sent {
+                        } else if error.is_none() && m.status < Status::Sent {
                             m.status = Status::Sent;
                         }
                     }
                 }
-                if let Some(e) = error {
+                if let Some(e) = error.filter(|_| !interrupted) {
                     self.notice(format!("Message not sent: {}", crate::net::short_error(&e)));
                 }
                 self.store.dirty = true;
@@ -1942,7 +2087,9 @@ impl App {
                 if let Some(st) = self.early_receipts.remove(&m.id).filter(|_| m.from_me) {
                     m.status = m.status.max(st).for_kind(m.kind);
                 }
-                let notify = live && !m.from_me && !m.waiting;
+                // Paused accounts never notify; what arrived meanwhile
+                // syncs in as missed/history on resume, badge only.
+                let notify = live && !m.from_me && !m.waiting && !self.paused;
                 // Came while this computer was offline: unread until it's read here (or on the
                 // phone, whose read receipt comes after it). Without this, reading it here sent
                 // no read receipt, so the phone kept its notification.
@@ -2210,9 +2357,11 @@ impl App {
         self.sound_pick.lock().unwrap().take();
         self.groups_fetched = false;
         self.connected = false;
+        self.logout_when_connected = None;
         self.syncing = None;
-        self.offline_since = Some(Instant::now());
+        self.offline_since = (!self.paused).then(Instant::now);
         // New Conn starts offline; logic must re-assert presence if focused.
+        // A paused account stays paused (no QR churn in the background).
         self.online = false;
         self.phase = Phase::Starting;
         let (raw_tx, rx) = channel();
@@ -2224,6 +2373,7 @@ impl App {
                 self.data_dir.clone(),
                 raw_tx,
                 self.wake.clone(),
+                !self.paused,
             ));
         }
     }
@@ -2830,35 +2980,9 @@ impl App {
                 }
             }
             Action::Retry(c, id) => {
-                let Some(conn) = &self.conn else { return };
-                let Some(ch) = self.store.chats.get(&c) else { return };
-                let Some(i) = ch.find(&id) else { return };
-                let m = ch.messages[i].clone();
-                let ephemeral = ch.ephemeral;
-                let md = m.media.clone().unwrap_or_default();
-                // the same message id: nothing of it reached WhatsApp, or it's ignored as a repeat
-                match m.kind {
-                    Kind::Sticker if media::sticker_path(&self.data_dir, &md.hash).exists() => conn.send_sticker(c.clone(), id.clone(), md.hash.clone(), ephemeral),
-                    Kind::Text => {
-                        let quote = m.quote.clone().map(|q| {
-                            let mine = self.store.is_me(&self.store.canon(&q.sender));
-                            (q, mine)
-                        });
-                        conn.send_text(c.clone(), id.clone(), m.text.clone(), quote, m.mentions.clone(), m.link.clone(), ephemeral);
-                    }
-                    _ if md.local.as_ref().is_some_and(|p| p.exists()) && m.kind != Kind::Voice => {
-                        conn.send_file(c.clone(), id.clone(), md.local.clone().unwrap(), m.text.clone(), ephemeral);
-                    }
-                    _ => {
-                        self.notice("This message can't be sent again from here. Send it again from the start.");
-                        return;
-                    }
+                if !self.retry_send(&c, &id) {
+                    self.notice("This message can't be sent again from here. Send it again from the start.");
                 }
-                self.pending_sends.insert(id.clone());
-                if let Some(m) = self.store.chats.get_mut(&c).and_then(|ch| ch.find(&id).map(|i| &mut ch.messages[i])) {
-                    m.status = Status::Pending;
-                }
-                self.store.dirty = true;
             }
             Action::SendSticker(c, hash) => {
                 if self.demo {
@@ -8828,6 +8952,25 @@ impl App {
             self.settings.quiet_until = quiet;
             self.settings.save();
         }
+        // Logout requested while paused/connecting: give the connection
+        // 30s to come up for a server deregistration, then fall back to
+        // wiping only the local session (with a plain warning).
+        if let Some(since) = self.logout_when_connected {
+            if since.elapsed() > Duration::from_secs(30) {
+                self.logout_when_connected = None;
+                self.notice(
+                    "Tidak bisa menyambung untuk logout ke server. Session lokal akun ini dihapus; kalau linked device masih muncul di HP, hapus dari WhatsApp di HP.",
+                );
+                self.restart_fresh();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+        // Toast actions for a paused account stay queued and run on resume
+        // (a reply typed into an old toast is held, not dropped).
+        if self.paused {
+            // still fall through to the save/zoom bookkeeping below
+        } else {
         // "Mute" picked in a notification
         let mutes = {
             let mut all = crate::sys::TOAST_MUTES.lock().unwrap();
@@ -8868,6 +9011,7 @@ impl App {
         };
         for (_, c, text) in replies {
             self.reply_from_toast(&c, &text);
+        }
         }
         if let Some((t, n)) = self.demo_live {
             if t.elapsed() > Duration::from_millis(700) {
@@ -8965,6 +9109,7 @@ impl App {
             self.unfocused_since = Some(Instant::now());
         }
         let want = self.selected
+            && !self.paused
             && self.ever_focused
             && self.unfocused_since.is_none_or(|t| t.elapsed() < Duration::from_secs(ONLINE_GRACE));
         if want != self.online {

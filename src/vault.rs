@@ -478,6 +478,10 @@ fn collect_backup_files(root: &Path) -> VResult<Vec<BackupFile>> {
     if let Some(bytes) = read_secure(&root.join("theme.json"))? {
         push("theme.json", bytes);
     }
+    // Same for the pause-background preference.
+    if let Some(bytes) = read_secure(&root.join("pause-background.json"))? {
+        push("pause-background.json", bytes);
+    }
     for dir in account_dirs(root) {
         let Some(id) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -551,7 +555,7 @@ pub fn export_backup(root: &Path, dest: &Path, password: &str) -> VResult<usize>
 }
 
 fn valid_backup_path(path: &str) -> bool {
-    if path == "accounts.json" || path == "theme.json" {
+    if path == "accounts.json" || path == "theme.json" || path == "pause-background.json" {
         return true;
     }
     let parts: Vec<&str> = path.split('/').collect();
@@ -661,6 +665,9 @@ pub fn apply_pending_restore(root: &Path) -> VResult<bool> {
     if staging.join("theme.json").exists() {
         aside.extend(["theme.json", "theme.json.dpapi"]);
     }
+    if staging.join("pause-background.json").exists() {
+        aside.extend(["pause-background.json", "pause-background.json.dpapi"]);
+    }
     for name in aside {
         let from = root.join(name);
         if from.exists() {
@@ -679,6 +686,13 @@ pub fn apply_pending_restore(root: &Path) -> VResult<bool> {
             std::fs::rename(staging.join("theme.json"), root.join("theme.json"))
                 .map_err(|e| e.to_string())?;
         }
+        if staging.join("pause-background.json").exists() {
+            std::fs::rename(
+                staging.join("pause-background.json"),
+                root.join("pause-background.json"),
+            )
+            .map_err(|e| e.to_string())?;
+        }
         if staging.join("accounts").exists() {
             std::fs::rename(staging.join("accounts"), root.join("accounts"))
                 .map_err(|e| e.to_string())?;
@@ -690,6 +704,8 @@ pub fn apply_pending_restore(root: &Path) -> VResult<bool> {
     if let Err(e) = apply(root, &staging) {
         // Best-effort rollback of the original data.
         let _ = std::fs::remove_file(root.join("accounts.json"));
+        let _ = std::fs::remove_file(root.join("theme.json"));
+        let _ = std::fs::remove_file(root.join("pause-background.json"));
         let _ = std::fs::remove_dir_all(root.join("accounts"));
         for (from, to) in moved.iter().rev() {
             let _ = std::fs::rename(to, from);

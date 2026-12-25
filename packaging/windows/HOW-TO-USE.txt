@@ -1,14 +1,19 @@
-WhatsApp Dual Account 0.2.8-dual.10
+WhatsApp Dual Account 0.2.8-dual.11
 
-1. Run WhatsApp-Dual-Setup-MSVC-v2.exe and finish the installer.
+1. Run the WhatsApp-Dual-Setup-MSVC installer and finish the installer.
    Shortcuts are created on the Desktop and in the Start Menu.
 2. Open the green "WhatsApp Dual" shortcut.
 3. Scan the first account QR from WhatsApp on your phone:
    Linked devices > Link a device.
-4. For the second account, click + on the left rail and scan the
-   second number's QR. Switch accounts by clicking an avatar or
-   pressing Ctrl+1 / Ctrl+2.
-5. Backup / Restore / Update buttons are on the left rail, above +.
+4. For the second account, open the drawer (hamburger, top left),
+   choose Add Account, and scan the second number's QR. Switch
+   accounts from the drawer or with Ctrl+1 / Ctrl+2.
+5. Backup / Restore / Update are in the drawer.
+   - Pause background accounts (drawer, on by default): only the
+     account you open stays connected. Paused accounts are not
+     logged out; they keep their session and chats, show their last
+     unread badge, send no notifications, and sync when opened.
+     Turn it off in the drawer to keep every account live.
    - Backup exports all accounts into one password-encrypted file.
    - Restore applies a backup on next startup (no QR re-scan needed).
    - Update checks GitHub Releases and only installs after you click.
