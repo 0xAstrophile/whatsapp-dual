@@ -1651,7 +1651,7 @@ fn convert_history(h: &wa::HistorySync) -> History {
             let item = match item {
                 Item::New(mut m) => {
                     // the phone keeps who got and read it in the receipts, not always in `status`
-                    m.status = if from_me { status_of(w.status).max(receipts_status(&w.user_receipt).unwrap_or(Status::Sent)) } else { Status::Read };
+                    m.status = if from_me { status_of(w.status).max(receipts_status(&w.user_receipt).unwrap_or(Status::Sent)).for_kind(m.kind) } else { Status::Read };
                     m.starred = w.starred.unwrap_or(false);
                     for pu in &w.poll_updates {
                         let (Some(k), Some(v)) = (pu.poll_update_message_key.as_option(), pu.vote.as_option()) else { continue };

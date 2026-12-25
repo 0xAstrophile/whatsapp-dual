@@ -1533,6 +1533,7 @@ impl App {
                     match found {
                         Some((k, i)) => {
                             let m = &mut self.store.chats.get_mut(&k).unwrap().messages[i];
+                            let status = status.for_kind(m.kind);
                             if m.from_me && m.status < status {
                                 m.status = status;
                                 self.store.dirty = true;
@@ -1910,7 +1911,7 @@ impl App {
                     m.status = Status::Sent;
                 }
                 if let Some(st) = self.early_receipts.remove(&m.id).filter(|_| m.from_me) {
-                    m.status = m.status.max(st);
+                    m.status = m.status.max(st).for_kind(m.kind);
                 }
                 let notify = live && !m.from_me && !m.waiting;
                 // Came while this computer was offline: unread until it's read here (or on the
@@ -4207,7 +4208,7 @@ impl App {
             put(p, g, x, gy, pal.dim);
         } else if let Some(m) = last {
             if m.from_me && !m.revoked && m.kind != Kind::System {
-                draw_status_badge(p, pos2(x + 7.0, y2), 14.0, m.status);
+                draw_status_badge(p, pos2(x + 7.0, y2), 14.0, m.status.for_kind(m.kind));
                 x += 14.0 + 5.0;
             }
             let mut prev = self.preview(&m);
@@ -6036,7 +6037,7 @@ impl App {
             // the BBM box pops when the message is delivered or read
             let k = pop_on_change(ui.ctx(), self.eid(("tick", chat, &m.id)), m.status as u64);
             let c = pos2(mx - STATUS_BADGE / 2.0, meta_y - STATUS_BADGE / 2.0);
-            draw_status_badge(p, c, STATUS_BADGE * k, m.status);
+            draw_status_badge(p, c, STATUS_BADGE * k, m.status.for_kind(m.kind));
             mx -= STATUS_BADGE + 4.0;
         }
         let mw = meta_g.size().x;

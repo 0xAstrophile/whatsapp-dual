@@ -93,6 +93,12 @@ pub fn store() -> Store {
     let mut pend = mk(true, "", 290, "And the route we took");
     pend.status = Status::Pending;
     c.upsert(pend);
+    // a played voice note of mine: green play box, beside the green R on read text above
+    let mut played = mk(true, "", 280, "");
+    played.kind = Kind::Voice;
+    played.status = Status::Played;
+    played.media = Some(Media { seconds: 7, waveform: voice(7).waveform(64), ..Default::default() });
+    c.upsert(played);
     s.chats.insert(dana.into(), c);
 
     // A family group with several senders

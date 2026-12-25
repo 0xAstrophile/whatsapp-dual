@@ -30,6 +30,19 @@ pub enum Status {
     Played,
 }
 
+impl Status {
+    /// Played only ever describes a voice/audio note that was listened to. WhatsApp's
+    /// history sync and receipts also report Played for ordinary read messages (text,
+    /// photos, stickers), which must show as Read — the green "R" box, not a play mark.
+    pub fn for_kind(self, kind: Kind) -> Status {
+        if self == Status::Played && !matches!(kind, Kind::Voice | Kind::Audio) {
+            Status::Read
+        } else {
+            self
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Kind {
     #[default]
@@ -417,7 +430,8 @@ impl Chat {
         }
     }
 
-    pub fn upsert(&mut self, m: Msg) -> bool {
+    pub fn upsert(&mut self, mut m: Msg) -> bool {
+        m.status = m.status.for_kind(m.kind);
         if self.deleted.contains(&m.id) {
             return false;
         }
@@ -442,7 +456,7 @@ impl Chat {
             if old.via.is_empty() {
                 old.via = via;
             }
-            old.status = status;
+            old.status = status.for_kind(old.kind);
             if old.reactions.is_empty() {
                 old.reactions = reactions;
             }
@@ -612,6 +626,8 @@ impl Store {
         // stickers saved before the sticker cache existed
         for c in s.chats.values_mut() {
             for m in &mut c.messages {
+                // chats saved before this fix may hold Played on read text/photos
+                m.status = m.status.for_kind(m.kind);
                 if let (Kind::Sticker, Some(md)) = (m.kind, m.media.as_mut()) {
                     if md.hash.is_empty() {
                         md.hash = crate::net::sticker_hash(&md.proto);
@@ -877,6 +893,21 @@ mod tests {
         }
         assert_eq!(c.pinned_now(50), vec!["b", "c", "d"]);
         assert!(c.pinned_now(200).is_empty());
+    }
+
+    #[test]
+    fn played_only_for_voice_and_audio() {
+        assert_eq!(Status::Played.for_kind(Kind::Text), Status::Read);
+        assert_eq!(Status::Played.for_kind(Kind::Image), Status::Read);
+        assert_eq!(Status::Played.for_kind(Kind::Sticker), Status::Read);
+        assert_eq!(Status::Played.for_kind(Kind::Voice), Status::Played);
+        assert_eq!(Status::Played.for_kind(Kind::Audio), Status::Played);
+        assert_eq!(Status::Read.for_kind(Kind::Voice), Status::Read);
+        let mut c = Chat::default();
+        let mut m = msg("a", 1);
+        m.status = Status::Played;
+        c.upsert(m);
+        assert_eq!(c.messages[0].status, Status::Read);
     }
 
     #[test]
