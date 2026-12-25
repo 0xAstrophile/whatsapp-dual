@@ -273,17 +273,6 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// The choices in a notification's "Mute for" list: id, label, seconds (-1 = always).
-pub const MUTE_TIMES: [(&str, &str, i64); 5] =
-    [("15m", "15 minutes", 15 * 60), ("1h", "1 hour", 3600), ("8h", "8 hours", 8 * 3600), ("1w", "1 week", 7 * 86400), ("always", "Always", -1)];
-
-/// Mutes picked in notifications: account, chat and an id from `MUTE_TIMES`.
-/// The UI thread takes them, woken by `TOAST_WAKE`.
-pub static TOAST_MUTES: std::sync::Mutex<Vec<(crate::accounts::AccountId, String, String)>> =
-    std::sync::Mutex::new(Vec::new());
-/// (account, chat) whose notification's "Mark as read" button was clicked.
-pub static TOAST_READS: std::sync::Mutex<Vec<(crate::accounts::AccountId, String)>> =
-    std::sync::Mutex::new(Vec::new());
 /// (account, chat) whose notification body was clicked: open that account/chat.
 pub static TOAST_OPENS: std::sync::Mutex<Vec<(crate::accounts::AccountId, String)>> =
     std::sync::Mutex::new(Vec::new());
@@ -294,19 +283,6 @@ pub static TOAST_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::s
 
 /// The newest notification of each chat. Windows only reports button clicks while these live.
 static TOASTS: std::sync::Mutex<std::collections::BTreeMap<String, ToastNotification>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// What a click on a notification's Mute button picked, if that's what was clicked.
-fn picked_mute(args: &windows::core::Ref<windows::core::IInspectable>) -> Option<String> {
-    use windows::Foundation::IPropertyValue;
-    use windows::UI::Notifications::ToastActivatedEventArgs;
-    use windows::core::Interface;
-    let a = args.as_ref()?.cast::<ToastActivatedEventArgs>().ok()?;
-    if a.Arguments().ok()? != "mute" {
-        return None;
-    }
-    let v = a.UserInput().ok()?.Lookup(&HSTRING::from("time")).ok()?;
-    Some(v.cast::<IPropertyValue>().ok()?.GetString().ok()?.to_string())
-}
 
 /// Whether this notification button (by its `arguments`) was the one clicked.
 fn clicked(args: &windows::core::Ref<windows::core::IInspectable>, what: &str) -> bool {
@@ -347,9 +323,9 @@ fn file_uri(path: &std::path::Path) -> String {
 
 /// Rich toast: sender as the title, message preview as the body, the
 /// receiving account as attribution, chat avatar as the app logo when we
-/// have one cached, then reply box + Reply / Mute / Mark as read.
-/// `level` degrades gracefully: 0 = everything, 1 = reply only,
-/// 2 = plain title/body. A fallback still says who wrote what.
+/// have one cached, then just a reply box + Reply button.
+/// `level` degrades gracefully: 0 = avatar + reply, 1 = reply without
+/// avatar, 2 = plain title/body. A fallback still says who wrote what.
 fn toast_xml(
     title: &str,
     body: &str,
@@ -361,11 +337,13 @@ fn toast_xml(
     let mut x = String::new();
     x += r#"<toast activationType="foreground" arguments="open">"#;
     x += r#"<visual><binding template="ToastGeneric">"#;
-    if let Some(a) = avatar {
-        x += &format!(
-            r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#,
-            esc(&file_uri(a))
-        );
+    if level == 0 {
+        if let Some(a) = avatar {
+            x += &format!(
+                r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#,
+                esc(&file_uri(a))
+            );
+        }
     }
     x += &format!("<text>{}</text>", esc(title));
     x += &format!("<text>{}</text>", esc(body));
@@ -377,21 +355,8 @@ fn toast_xml(
     }
     x += "</binding></visual>";
     if level < 2 {
-        // Inputs first, then buttons: the canonical order the Windows
-        // toast schema examples use.
         x += r#"<actions><input id="reply" type="text" placeHolderContent="Reply…"/>"#;
-        if level == 0 {
-            x += r#"<input id="time" type="selection" title="Mute this chat for" defaultInput="1h">"#;
-            for (id, label, _) in MUTE_TIMES {
-                x += &format!(r#"<selection id="{id}" content="{label}"/>"#);
-            }
-            x += "</input>";
-        }
-        x += r#"<action content="Reply" arguments="reply" activationType="foreground" hint-inputId="reply"/>"#;
-        if level == 0 {
-            x += r#"<action content="Mute" arguments="mute" activationType="foreground"/>"#;
-        }
-        x += r#"<action content="Mark as read" arguments="read" activationType="foreground"/></actions>"#;
+        x += r#"<action content="Reply" arguments="reply" activationType="foreground" hint-inputId="reply"/></actions>"#;
     }
     if !sound {
         x += r#"<audio silent="true"/>"#;
@@ -399,8 +364,8 @@ fn toast_xml(
     x + "</toast>"
 }
 
-/// Shows a message notification, with a list to mute the chat for a while and a button to
-/// mark it read. There is one per chat: a newer one replaces the older one.
+/// Shows a message notification with an inline reply box. There is one
+/// per chat: a newer one replaces the older one.
 pub fn notify(
     account_id: &crate::accounts::AccountId,
     account_label: &str,
@@ -445,12 +410,6 @@ fn show_toast(
                 TOAST_REPLIES.lock().unwrap().push((account.clone(), jid.clone(), text));
             }
             true
-        } else if let Some(time) = picked_mute(&args) {
-            TOAST_MUTES.lock().unwrap().push((account.clone(), jid.clone(), time));
-            true
-        } else if clicked(&args, "read") {
-            TOAST_READS.lock().unwrap().push((account.clone(), jid.clone()));
-            true
         } else if clicked(&args, "open") {
             TOAST_OPENS.lock().unwrap().push((account.clone(), jid.clone()));
             TRAY_SHOW.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -488,10 +447,8 @@ fn show_toast(
 }
 
 /// Drops every queued/live notification for one account (logout/remove), so
-/// a stale mute/read/open can never land on another account later.
+/// a stale reply/open can never land on another account later.
 pub fn purge_toasts(account_id: &crate::accounts::AccountId) {
-    TOAST_MUTES.lock().unwrap().retain(|(a, _, _)| a != account_id);
-    TOAST_READS.lock().unwrap().retain(|(a, _)| a != account_id);
     TOAST_OPENS.lock().unwrap().retain(|(a, _)| a != account_id);
     TOAST_REPLIES.lock().unwrap().retain(|(a, _, _)| a != account_id);
     let prefix = format!("{}:", account_id.as_str());
@@ -904,18 +861,17 @@ mod tests {
             assert!(xml.contains("A &amp; B &lt;x&gt;"), "level {level}: {xml}");
             assert!(xml.contains("Akun 1"), "level {level}: {xml}");
             assert_eq!(count("text"), 3, "level {level}");
-            assert_eq!(count("image"), 1, "level {level}");
+            assert_eq!(count("image"), if level == 0 { 1 } else { 0 }, "level {level}");
+            // No mute, no mark-as-read, at any level: reply only.
+            assert!(!xml.to_lowercase().contains("mute"), "level {level}: {xml}");
+            assert!(!xml.contains("Mark as read"), "level {level}: {xml}");
+            assert_eq!(count("selection"), 0, "level {level}");
             match level {
-                // Reply + Mute + Mark as read, reply box + mute selection.
-                0 => {
-                    assert_eq!(count("action"), 3);
-                    assert_eq!(count("input"), 2);
-                    assert_eq!(count("selection"), 5);
-                    assert!(xml.contains(r#"hint-inputId="reply""#));
-                }
-                1 => {
-                    assert_eq!(count("action"), 2);
+                // Reply box + Reply button only.
+                0 | 1 => {
+                    assert_eq!(count("action"), 1);
                     assert_eq!(count("input"), 1);
+                    assert!(xml.contains(r#"hint-inputId="reply""#));
                 }
                 _ => {
                     assert_eq!(count("action"), 0);

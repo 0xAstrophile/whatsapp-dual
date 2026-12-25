@@ -8971,36 +8971,6 @@ impl App {
         if self.paused {
             // still fall through to the save/zoom bookkeeping below
         } else {
-        // "Mute" picked in a notification
-        let mutes = {
-            let mut all = crate::sys::TOAST_MUTES.lock().unwrap();
-            let (mine, rest): (Vec<_>, Vec<_>) =
-                std::mem::take(&mut *all).into_iter().partition(|(a, _, _)| a == &self.account_id);
-            *all = rest;
-            mine
-        };
-        for (_, c, time) in mutes {
-            let c = self.store.canon(&c);
-            let Some((_, label, secs)) = crate::sys::MUTE_TIMES.into_iter().find(|t| t.0 == time) else { continue };
-            let Some(ch) = self.store.chats.get(&c) else { continue };
-            let name = self.store.chat_name(ch);
-            self.run(ctx, Action::Mute(c, if secs < 0 { -1 } else { now() + secs }));
-            self.notice(if secs < 0 { format!("{name} is muted") } else { format!("{name} is muted for {label}") });
-        }
-        // "Mark as read" clicked in a notification: read on the phone too, without opening it
-        let reads = {
-            let mut all = crate::sys::TOAST_READS.lock().unwrap();
-            let (mine, rest): (Vec<_>, Vec<_>) =
-                std::mem::take(&mut *all).into_iter().partition(|(a, _)| a == &self.account_id);
-            *all = rest;
-            mine
-        };
-        for (_, c) in reads {
-            let c = self.store.canon(&c);
-            if self.store.chats.contains_key(&c) {
-                self.mark_chat_read(c);
-            }
-        }
         // Inline reply typed into a notification: send from this account.
         let replies = {
             let mut all = crate::sys::TOAST_REPLIES.lock().unwrap();
