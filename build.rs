@@ -61,7 +61,7 @@ fn entry(out: &mut Vec<u8>, kind: u16, id: u16, flags: u16, data: &[u8]) {
 }
 
 fn rc_script() -> String {
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.8-dual.2".into());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.8-dual.3".into());
     let quad = version.rsplit('.').next().unwrap_or("2");
     format!(r#"
 1 ICON "whatsapp-dual.ico"

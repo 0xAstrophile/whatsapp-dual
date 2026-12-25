@@ -619,7 +619,14 @@ impl MultiApp {
                         .as_ref()
                         .is_none_or(|old| old.version != m.version);
                     self.update_available = Some(m.clone());
-                    if is_new && self.dialog.is_none() {
+                    if let Some(Dialog::Update { status, manifest, .. }) = &mut self.dialog {
+                        *status = format!(
+                            "Versi baru {} tersedia (sekarang {}). Data akun/chat tidak akan hilang.",
+                            m.version,
+                            crate::update::CURRENT_VERSION
+                        );
+                        *manifest = Some(m.clone());
+                    } else if is_new && self.dialog.is_none() {
                         self.dialog = Some(Dialog::Update {
                             status: format!(
                                 "Versi baru {} tersedia (sekarang {}). Data akun/chat tidak akan hilang.",
@@ -1308,7 +1315,16 @@ impl MultiApp {
                                         }
                                     }
                                 });
-                                if act.is_none() && !close {
+                                // CheckUpdate/SaveUpdateUrl keep the dialog open so
+                                // the status line can show progress and the result;
+                                // only Tutup (or DoUpdate, replaced by Info) closes it.
+                                if !close
+                                    && matches!(
+                                        act,
+                                        None | Some(Act::CheckUpdate)
+                                            | Some(Act::SaveUpdateUrl(_))
+                                    )
+                                {
                                     keep = Some(Dialog::Update { status, manifest, url_input });
                                 }
                             }
