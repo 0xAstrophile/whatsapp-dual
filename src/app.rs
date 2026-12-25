@@ -6,7 +6,7 @@ use crate::accounts::{AccountId, AccountProfile};
 use crate::net::{AccountSender, ChatAct, ChatInfo, Conn, Item, Meta, Net};
 use crate::links;
 use crate::store::{Kind, LinkPreview, Msg, Quote, Status, Store};
-use crate::theme::{self, Pal, bold, font, icon};
+use crate::theme::{self, Pal, bbm_font, bold, font, icon};
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use egui::{
     Align2, Color32, CornerRadius, Id, Key, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
@@ -384,6 +384,8 @@ pub struct App {
     find: Option<Find>,
     /// A menu was open when this frame began: Escape only closes that.
     menu_open: bool,
+    /// The drawer asked for the main (settings) menu.
+    settings_menu_request: bool,
     /// The newest message seen at the bottom of the open chat: (chat, message id).
     seen: (String, String),
     /// Where the open chat was scrolled to last frame, and when that last moved.
@@ -1002,6 +1004,7 @@ impl App {
             dialog: None,
             find: None,
             menu_open: false,
+            settings_menu_request: false,
             seen: Default::default(),
             scrolled: Default::default(),
             recent_emoji: vec![],
@@ -1037,6 +1040,21 @@ impl App {
 
     pub fn set_input_blocked(&mut self, blocked: bool) {
         self.input_blocked = blocked;
+    }
+
+    /// Opens the main ⋮ menu (theme, zoom, notifications, sounds, logout):
+    /// the drawer's Settings row lands here.
+    pub fn request_settings_menu(&mut self) {
+        self.settings_menu_request = true;
+        self.side = Side::Chats;
+    }
+
+    /// Night Mode for the Original theme: flips its light/dark setting.
+    pub fn toggle_night_mode(&mut self, ctx: &egui::Context, currently_dark: bool) {
+        self.settings.theme = if currently_dark { "light".into() } else { "dark".into() };
+        self.settings.apply(ctx);
+        self.settings.save();
+        ctx.request_repaint();
     }
 
     pub fn own_avatar(&mut self) -> Option<TextureHandle> {
@@ -1198,6 +1216,55 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Switching into this account always lands on the empty "select a
+    /// chat" view: the previously open chat is not restored. Drafts,
+    /// search and filters are untouched.
+    pub fn close_open_chat(&mut self) {
+        self.open = None;
+        self.info_open = false;
+        self.find = None;
+        self.reply_to = None;
+        self.editing = None;
+        self.select = None;
+    }
+
+    /// Inline reply typed into a Windows toast: sends from this account to
+    /// that chat (plain text; mentions/link previews are composer-only),
+    /// and marks the chat read, as replying implies.
+    pub fn reply_from_toast(&mut self, chat: &str, text: &str) {
+        let chat = self.store.canon(chat);
+        let text = text.trim().to_string();
+        if text.is_empty() || !self.store.chats.contains_key(&chat) {
+            return;
+        }
+        let id = match &self.conn {
+            Some(c) => match c.new_id() {
+                Some(id) => id,
+                None => {
+                    self.notice("Not connected yet — reply not sent.");
+                    return;
+                }
+            },
+            None => format!("DEMO{}", now()),
+        };
+        let msg = Msg {
+            id: id.clone(),
+            from_me: true,
+            ts: now(),
+            text: text.clone(),
+            status: if self.demo { Status::Read } else { Status::Pending },
+            ..Default::default()
+        };
+        self.pending_sends.insert(id.clone());
+        self.store.chat(&chat).upsert(msg);
+        self.store.dirty = true;
+        if let Some(conn) = &self.conn {
+            let ephemeral = self.store.chats.get(&chat).map_or(0, |c| c.ephemeral);
+            conn.send_text(chat.clone(), id, text, None, vec![], None, ephemeral);
+        }
+        self.mark_chat_read(chat);
     }
 
     pub fn open_chat_from_notification(&mut self, chat: String) {
@@ -3580,7 +3647,10 @@ impl App {
         let mr = ui.interact(mb, self.eid("main-menu"), Sense::click());
         hover_circle(ui, &mr, mb.center(), 19.0, pal.hover);
         ui.painter().text(mb.center(), Align2::CENTER_CENTER, icon::MORE, font(16.0), pal.text);
-        if self.demo && ui.ctx().cumulative_frame_nr() == 2 && std::env::args().any(|a| a == "--menu") {
+        if self.settings_menu_request
+            || (self.demo && ui.ctx().cumulative_frame_nr() == 2 && std::env::args().any(|a| a == "--menu"))
+        {
+            self.settings_menu_request = false;
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&mr));
         }
         // stays open while you pick a theme or try sounds; the other items close it
@@ -3761,7 +3831,8 @@ impl App {
         });
 
         // search box
-        let sb = Rect::from_min_size(pos2(rect.left() + 14.0, head.bottom() + 2.0), vec2(rect.width() - 28.0, 38.0));
+        // shifted right: the hamburger (drawn by MultiApp) sits beside the search box
+        let sb = Rect::from_min_size(pos2(rect.left() + 66.0, head.bottom() + 2.0), vec2(rect.width() - 80.0, 38.0));
         ui.painter().rect_filled(sb, 19.0, pal.field);
         ui.painter().text(pos2(sb.left() + 20.0, sb.center().y), Align2::CENTER_CENTER, icon::SEARCH, font(14.0), pal.dim);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sb.left() + 40.0, sb.top() + 7.0), pos2(sb.right() - 30.0, sb.bottom() - 2.0))));
@@ -4136,11 +4207,8 @@ impl App {
             put(p, g, x, gy, pal.dim);
         } else if let Some(m) = last {
             if m.from_me && !m.revoked && m.kind != Kind::System {
-                let (t, c) = tick(m.status, pal);
-                let g = p.layout_no_wrap(t.into(), font(13.0), c);
-                let gw = g.size().x;
-                p.galley(pos2(x, y2 - g.size().y / 2.0), g, c);
-                x += gw + 4.0;
+                draw_status_badge(p, pos2(x + 7.0, y2), 14.0, m.status);
+                x += 14.0 + 5.0;
             }
             let mut prev = self.preview(&m);
             if is_group && !m.from_me && !m.sender.is_empty() && m.kind != Kind::System {
@@ -4573,7 +4641,8 @@ impl App {
             return;
         }
         // new chat: search, New group, contacts
-        let sb = Rect::from_min_size(pos2(rect.left() + 14.0, head.bottom() + 2.0), vec2(rect.width() - 28.0, 38.0));
+        // shifted right: the hamburger (drawn by MultiApp) sits beside the search box
+        let sb = Rect::from_min_size(pos2(rect.left() + 66.0, head.bottom() + 2.0), vec2(rect.width() - 80.0, 38.0));
         ui.painter().rect_filled(sb, 19.0, pal.field);
         ui.painter().text(pos2(sb.left() + 20.0, sb.center().y), Align2::CENTER_CENTER, icon::SEARCH, font(14.0), pal.dim);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sb.left() + 40.0, sb.top() + 7.0), pos2(sb.right() - 14.0, sb.bottom() - 2.0))));
@@ -5610,11 +5679,8 @@ impl App {
         }
         meta.push_str(&fmt_time(m.ts));
         let meta_g = p.layout_no_wrap(meta, font(11.0), meta_col);
-        let tick_g = (m.from_me && !revoked).then(|| {
-            let (t, c) = tick(m.status, pal);
-            p.layout_no_wrap(t.into(), font(13.0), c)
-        });
-        let meta_w = meta_g.size().x + tick_g.as_ref().map_or(0.0, |g| g.size().x + 3.0);
+        let has_badge = m.from_me && !revoked;
+        let meta_w = meta_g.size().x + if has_badge { STATUS_BADGE + 4.0 } else { 0.0 };
 
         let mut content_w: f32 = 0.0;
         let mut h = 0.0;
@@ -5966,21 +6032,12 @@ impl App {
             p.rect_filled(bg, 8.0, Color32::from_black_alpha(110));
         }
         let mc = if on_picture { Color32::WHITE } else { meta_col };
-        if let Some(tg) = tick_g {
-            let tw = tg.size().x;
-            let col = tg.job.sections.first().map_or(mc, |s| s.format.color);
-            let col = if on_picture && m.status < Status::Read { Color32::WHITE } else { col };
-            let at = pos2(mx - tw, meta_y - tg.size().y + 1.0);
-            // a tick pops when the message is delivered or read
+        if has_badge {
+            // the BBM box pops when the message is delivered or read
             let k = pop_on_change(ui.ctx(), self.eid(("tick", chat, &m.id)), m.status as u64);
-            if k < 1.0 {
-                let c = at + tg.size() / 2.0;
-                let gk = p.layout_no_wrap(tg.text().to_string(), font(13.0 * k), col);
-                p.galley(c - gk.size() / 2.0, gk, col);
-            } else {
-                p.galley(at, tg, col);
-            }
-            mx -= tw + 3.0;
+            let c = pos2(mx - STATUS_BADGE / 2.0, meta_y - STATUS_BADGE / 2.0);
+            draw_status_badge(p, c, STATUS_BADGE * k, m.status);
+            mx -= STATUS_BADGE + 4.0;
         }
         let mw = meta_g.size().x;
         let mh = meta_g.size().y;
@@ -7896,13 +7953,68 @@ fn put(p: &egui::Painter, g: Arc<egui::Galley>, x: f32, y: f32, col: Color32) {
     p.galley(pos2(ax, y), g, col);
 }
 
-fn tick(s: Status, pal: Pal) -> (&'static str, Color32) {
+/// Side of the BBM-style status box beside the message time.
+const STATUS_BADGE: f32 = 15.0;
+
+/// The BBM-style status box, replacing the WhatsApp ticks everywhere: a grey box with a
+/// clock while pending, a grey box with a check once sent, a blue "D" box when delivered
+/// and a green "R" box when read (white italic serif, as on BBM). A played voice note
+/// gets a green box with a play mark; an error a red box with "!". Colours stay the same
+/// in every theme, like the original.
+fn draw_status_badge(p: &egui::Painter, center: egui::Pos2, size: f32, s: Status) {
+    let (top, bot, edge) = match s {
+        Status::Delivered => ((86, 169, 222), (31, 108, 178), (20, 82, 140)),
+        Status::Read | Status::Played => ((166, 205, 74), (111, 170, 45), (82, 138, 30)),
+        Status::Error => ((224, 102, 92), (192, 57, 43), (150, 40, 30)),
+        Status::Pending | Status::Sent => ((158, 168, 176), (108, 120, 130), (84, 96, 106)),
+    };
+    let c = |t: (u8, u8, u8)| Color32::from_rgb(t.0, t.1, t.2);
+    let r = Rect::from_center_size(center, vec2(size, size));
+    let rad = (size * 0.09).max(1.0);
+    p.rect_filled(r, rad, c(bot));
+    // lighter top half + bevel lines: the subtle gloss of the old BBM icons, no gradient mesh
+    let top_r = Rect::from_min_max(r.min, pos2(r.right(), center.y));
+    p.rect_filled(top_r, CornerRadius { nw: rad as u8, ne: rad as u8, sw: 0, se: 0 }, c(top));
+    p.rect_stroke(r, rad, Stroke::new(1.0, c(edge)), StrokeKind::Inside);
+    p.hline(r.left() + rad..=r.right() - rad, r.top() + 1.0, Stroke::new(1.0, Color32::from_white_alpha(90)));
+    let white = Color32::WHITE;
+    let shadow = Color32::from_black_alpha(80);
+    let off = vec2(0.5, 0.5);
     match s {
-        Status::Error => ("⚠", pal.danger),
-        Status::Pending => (icon::CLOCK, pal.dim),
-        Status::Sent => ("✓", pal.dim),
-        Status::Delivered => ("✓✓", pal.dim),
-        Status::Read | Status::Played => ("✓✓", pal.tick_read),
+        Status::Delivered | Status::Read => {
+            let letter = if s == Status::Delivered { "D" } else { "R" };
+            p.text(center + off, Align2::CENTER_CENTER, letter, bbm_font(size * 0.86), shadow);
+            p.text(center, Align2::CENTER_CENTER, letter, bbm_font(size * 0.86), white);
+        }
+        Status::Error => {
+            p.text(center + off, Align2::CENTER_CENTER, "!", bold(size * 0.8), shadow);
+            p.text(center, Align2::CENTER_CENTER, "!", bold(size * 0.8), white);
+        }
+        Status::Played => {
+            let t = size * 0.24;
+            let tri = |o: egui::Vec2| vec![center + o + vec2(-t * 0.7, -t), center + o + vec2(-t * 0.7, t), center + o + vec2(t, 0.0)];
+            p.add(egui::Shape::convex_polygon(tri(off), shadow, Stroke::NONE));
+            p.add(egui::Shape::convex_polygon(tri(vec2(0.0, 0.0)), white, Stroke::NONE));
+        }
+        Status::Sent => {
+            let w = size * 0.58;
+            let h = w * 0.72;
+            let pts = |o: egui::Vec2| {
+                vec![center + o + vec2(-w / 2.0, h * 0.05), center + o + vec2(-w * 0.12, h / 2.0), center + o + vec2(w / 2.0, -h / 2.0)]
+            };
+            p.add(egui::Shape::line(pts(off), Stroke::new((size * 0.11).max(1.4), shadow)));
+            p.add(egui::Shape::line(pts(vec2(0.0, 0.0)), Stroke::new((size * 0.11).max(1.4), white)));
+        }
+        Status::Pending => {
+            let rad_c = size * 0.27;
+            for (o, col) in [(off, shadow), (vec2(0.0, 0.0), white)] {
+                p.circle_stroke(center + o, rad_c, Stroke::new((size * 0.075).max(1.1), col));
+                p.add(egui::Shape::line(
+                    vec![center + o + vec2(0.0, -rad_c * 0.55), center + o, center + o + vec2(rad_c * 0.45, rad_c * 0.25)],
+                    Stroke::new((size * 0.075).max(1.1), col),
+                ));
+            }
+        }
     }
 }
 
@@ -8746,6 +8858,17 @@ impl App {
             if self.store.chats.contains_key(&c) {
                 self.mark_chat_read(c);
             }
+        }
+        // Inline reply typed into a notification: send from this account.
+        let replies = {
+            let mut all = crate::sys::TOAST_REPLIES.lock().unwrap();
+            let (mine, rest): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut *all).into_iter().partition(|(a, _, _)| a == &self.account_id);
+            *all = rest;
+            mine
+        };
+        for (_, c, text) in replies {
+            self.reply_from_toast(&c, &text);
         }
         if let Some((t, n)) = self.demo_live {
             if t.elapsed() > Duration::from_millis(700) {

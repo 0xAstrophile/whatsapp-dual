@@ -211,6 +211,9 @@ pub static TOAST_READS: std::sync::Mutex<Vec<(crate::accounts::AccountId, String
 /// (account, chat) whose notification body was clicked: open that account/chat.
 pub static TOAST_OPENS: std::sync::Mutex<Vec<(crate::accounts::AccountId, String)>> =
     std::sync::Mutex::new(Vec::new());
+/// (account, chat, text) typed into a notification's inline reply box.
+pub static TOAST_REPLIES: std::sync::Mutex<Vec<(crate::accounts::AccountId, String, String)>> =
+    std::sync::Mutex::new(Vec::new());
 pub static TOAST_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
 /// The newest notification of each chat. Windows only reports button clicks while these live.
@@ -236,6 +239,19 @@ fn clicked(args: &windows::core::Ref<windows::core::IInspectable>, what: &str) -
     args.as_ref().and_then(|a| a.cast::<ToastActivatedEventArgs>().ok()).and_then(|a| a.Arguments().ok()).is_some_and(|a| a == what)
 }
 
+/// The text typed into the notification's reply box, if Reply was clicked.
+fn picked_reply(args: &windows::core::Ref<windows::core::IInspectable>) -> Option<String> {
+    use windows::Foundation::IPropertyValue;
+    use windows::UI::Notifications::ToastActivatedEventArgs;
+    use windows::core::Interface;
+    let a = args.as_ref()?.cast::<ToastActivatedEventArgs>().ok()?;
+    if a.Arguments().ok()? != "reply" {
+        return None;
+    }
+    let v = a.UserInput().ok()?.Lookup(&HSTRING::from("reply")).ok()?;
+    Some(v.cast::<IPropertyValue>().ok()?.GetString().ok()?.to_string())
+}
+
 fn toast_xml(title: &str, body: &str, sound: bool) -> String {
     let mut x = String::new();
     x += r#"<toast activationType="foreground" arguments="open">"#;
@@ -243,7 +259,9 @@ fn toast_xml(title: &str, body: &str, sound: bool) -> String {
     x += &format!("<text>{}</text>", esc(title));
     x += &format!("<text>{}</text>", esc(body));
     x += "</binding></visual>";
-    x += r#"<actions><input id="time" type="selection" title="Mute this chat for" defaultInput="1h">"#;
+    x += r#"<actions><input id="reply" type="text" placeHolderContent="Reply…"/>"#;
+    x += r#"<action content="Reply" arguments="reply" activationType="foreground" hint-inputId="reply"/>"#;
+    x += r#"<input id="time" type="selection" title="Mute this chat for" defaultInput="1h">"#;
     for (id, label, _) in MUTE_TIMES {
         x += &format!(r#"<selection id="{id}" content="{label}"/>"#);
     }
@@ -278,7 +296,12 @@ pub fn notify(
         let jid = chat.to_string();
         let account = account_id.clone();
         toast.Activated(&TypedEventHandler::new(move |_, args| {
-            let picked = if let Some(time) = picked_mute(&args) {
+            let picked = if let Some(text) = picked_reply(&args) {
+                if !text.trim().is_empty() {
+                    TOAST_REPLIES.lock().unwrap().push((account.clone(), jid.clone(), text));
+                }
+                true
+            } else if let Some(time) = picked_mute(&args) {
                 TOAST_MUTES.lock().unwrap().push((account.clone(), jid.clone(), time));
                 true
             } else if clicked(&args, "read") {
@@ -322,6 +345,7 @@ pub fn purge_toasts(account_id: &crate::accounts::AccountId) {
     TOAST_MUTES.lock().unwrap().retain(|(a, _, _)| a != account_id);
     TOAST_READS.lock().unwrap().retain(|(a, _)| a != account_id);
     TOAST_OPENS.lock().unwrap().retain(|(a, _)| a != account_id);
+    TOAST_REPLIES.lock().unwrap().retain(|(a, _, _)| a != account_id);
     let prefix = format!("{}:", account_id.as_str());
     TOASTS.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
     if let Ok(history) = ToastNotificationManager::History() {

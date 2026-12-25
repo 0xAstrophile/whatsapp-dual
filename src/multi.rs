@@ -2,7 +2,7 @@
 //!
 //! Each account is a separate upstream `app::App` instance with its own
 //! connection, store, settings, drafts, search/filter state and data folder.
-//! `MultiApp` only owns the account rail, routing of notification clicks,
+//! `MultiApp` only owns the navigation drawer, routing of notification clicks,
 //! process-wide title/tray state, and add/rename/logout/remove operations.
 //! Background accounts keep running `logic()` so messages and notifications
 //! arrive, but only the selected account is drawn or may claim focus/presence.
@@ -14,7 +14,6 @@ use crate::theme::{self, bold, font, icon};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
 use std::path::PathBuf;
 
-const RAIL_W: f32 = 78.0;
 
 enum Dialog {
     Add { label: String },
@@ -50,6 +49,8 @@ enum Pending {
     Backup,
     Restore,
     Update,
+    Settings,
+    NightMode,
 }
 
 pub struct MultiApp {
@@ -71,6 +72,33 @@ pub struct MultiApp {
     /// Account-switch fade: when the switch happened (overlay decays).
     switch_fade: Option<std::time::Instant>,
     saved_theme: theme::ThemeChoice,
+    drawer_open: bool,
+    drawer_theme_open: bool,
+}
+
+
+/// Round avatar (real picture clipped to a disc, else initials) for the drawer.
+fn draw_avatar(ui: &Ui, center: egui::Pos2, r: f32, tex: Option<&egui::TextureHandle>, initials: &str, key: &str) {
+    if let Some(tex) = tex {
+        let mut mesh = egui::Mesh::with_texture(tex.id());
+        mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: pos2(0.5, 0.5), color: Color32::WHITE });
+        let n = 40;
+        for k in 0..=n {
+            let a = k as f32 / n as f32 * std::f32::consts::TAU;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center + vec2(a.cos() * r, a.sin() * r),
+                uv: pos2(0.5 + a.cos() * 0.5, 0.5 + a.sin() * 0.5),
+                color: Color32::WHITE,
+            });
+            if k > 0 {
+                mesh.indices.extend([0, k, k + 1]);
+            }
+        }
+        ui.painter().add(mesh);
+    } else {
+        ui.painter().circle_filled(center, r, theme::avatar_color(key));
+        ui.painter().text(center, Align2::CENTER_CENTER, initials, bold(r * 0.68), Color32::WHITE);
+    }
 }
 
 impl MultiApp {
@@ -87,12 +115,16 @@ impl MultiApp {
                 id: AccountId::new("default").expect("valid id"),
                 label: "Demo".into(),
             };
+            let work = AccountProfile {
+                id: AccountId::new("account-2").expect("valid id"),
+                label: "Work".into(),
+            };
             (
                 root,
                 Registry {
                     active: profile.id.clone(),
-                    accounts: vec![profile],
-                    next_account: 2,
+                    accounts: vec![profile, work],
+                    next_account: 3,
                 },
                 None,
             )
@@ -209,6 +241,8 @@ impl MultiApp {
             update_available: None,
             switch_fade: None,
             saved_theme: theme::choice(),
+            drawer_open: demo && std::env::args().any(|a| a == "--drawer"),
+            drawer_theme_open: false,
         };
         if connect {
             // Quiet is process-wide; seed it from the active account, then
@@ -270,6 +304,10 @@ impl MultiApp {
         self.apps[previous].set_selected(ctx, false);
         self.apps[previous].save_now();
         self.active = next;
+        // Entering an account always shows the empty "select a chat" view,
+        // never that account's last open chat (notification clicks open
+        // their chat explicitly after switching).
+        self.apps[next].close_open_chat();
         self.apps[next].set_selected(ctx, true);
         self.registry.active = id.clone();
         if !self.demo && self.registry_error.is_none() {
@@ -606,6 +644,15 @@ impl MultiApp {
                     url_input: crate::update::manifest_url(&self.root).unwrap_or_default(),
                 });
             }
+            Pending::Settings => {
+                let active = self.active;
+                self.apps[active].request_settings_menu();
+            }
+            Pending::NightMode => {
+                let dark = theme::pal(ctx.global_style().visuals.dark_mode).dark;
+                let active = self.active;
+                self.apps[active].toggle_night_mode(ctx, dark);
+            }
         }
     }
 
@@ -698,25 +745,70 @@ impl MultiApp {
         }
     }
 
-    fn rail(&mut self, ui: &mut Ui, rect: Rect) -> Option<Pending> {
-        let pal = theme::pal(ui.ctx().global_style().visuals.dark_mode);
-        ui.painter().rect_filled(rect, 0.0, pal.rail);
-        ui.painter().vline(
-            rect.right() - 0.5,
-            rect.y_range(),
-            Stroke::new(1.0, pal.line),
-        );
-
+    /// Telegram-style navigation drawer: hamburger beside the search box,
+    /// sliding in over the chat list with a soft dim behind it. Everything
+    /// the old account rail held lives here: accounts (switch, rename,
+    /// reorder, logout, remove), add account, backup/restore/update,
+    /// theme, settings and night mode.
+    fn drawer_ui(&mut self, ui: &mut Ui, full: Rect) -> Option<Pending> {
+        let ctx = ui.ctx().clone();
+        let pal = theme::pal(ctx.global_style().visuals.dark_mode);
         let mut pending = None;
-        let entries_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 64.0 - 3.0 * 38.0));
-        let mut entries = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(entries_rect)
-                .id_salt("account-rail"),
-        );
-        entries.set_clip_rect(entries_rect);
-        // Precollect (including each account's own avatar texture) so the
-        // scroll closure does not borrow self.
+
+        // hamburger, beside the search box (chat list header is 64 tall,
+        // search row starts under it); a dot when another account has unread
+        let other_unread: usize = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.active)
+            .map(|(_, a)| a.unread_chats())
+            .sum();
+        if self.dialog.is_none() {
+            let hb = Rect::from_min_size(pos2(full.left() + 12.0, full.top() + 66.0), vec2(42.0, 42.0));
+            let resp = ui
+                .interact(hb, Id::new("drawer-hamburger"), Sense::click())
+                .on_hover_text("Accounts, backup, theme and settings");
+            if resp.hovered() {
+                ui.painter().circle_filled(hb.center(), 20.0, pal.hover);
+            }
+            // three drawn lines: no icon-font dependency for the main nav button
+            for dy in [-6.0, 0.0, 6.0] {
+                ui.painter().hline(
+                    hb.center().x - 9.0..=hb.center().x + 9.0,
+                    hb.center().y + dy,
+                    Stroke::new(2.0, pal.text),
+                );
+            }
+            if other_unread > 0 {
+                let c = pos2(hb.right() - 6.0, hb.top() + 8.0);
+                ui.painter().circle_filled(c, 8.0, pal.badge);
+                ui.painter().text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    if other_unread > 99 { "99+".into() } else { other_unread.to_string() },
+                    bold(8.5),
+                    pal.on_badge,
+                );
+            }
+            if resp.clicked() {
+                self.drawer_open = true;
+            }
+        }
+
+        let t = crate::motion::ease_out(ctx.animate_bool_with_time(
+            Id::new("drawer-anim"),
+            self.drawer_open,
+            if crate::motion::enabled() { 0.2 } else { 0.0 },
+        ));
+        if t <= 0.0 {
+            return pending;
+        }
+        if self.drawer_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            self.drawer_open = false;
+        }
+
+        // Precollect account rows (with avatar textures) before the Area.
         struct Entry {
             id: AccountId,
             label: String,
@@ -727,7 +819,7 @@ impl MultiApp {
             ready: bool,
             avatar: Option<egui::TextureHandle>,
         }
-        let entries_data: Vec<Entry> = self
+        let entries: Vec<Entry> = self
             .apps
             .iter_mut()
             .map(|app| Entry {
@@ -743,269 +835,263 @@ impl MultiApp {
             .collect();
         let active = self.active;
         let account_count = self.registry.accounts.len();
-        let can_edit_all = self.registry_error.is_none();
-        egui::ScrollArea::vertical()
-            .id_salt("account-rail-scroll")
-            .auto_shrink([false, false])
-            .show(&mut entries, |ui| {
-                ui.set_width(RAIL_W);
-                ui.add_space(10.0);
-                for (i, entry_data) in entries_data.iter().enumerate() {
-                    let id = entry_data.id.clone();
-                    let label = entry_data.label.clone();
-                    let detail = entry_data.detail.clone();
-                    let initials = entry_data.initials.clone();
-                    let unread = entry_data.unread;
-                    let connected = entry_data.connected;
-                    let ready = entry_data.ready;
-                    let selected = i == active;
+        let can_edit = self.registry_error.is_none();
+        let update_hot = self.update_available.is_some();
+        let theme_expanded = self.drawer_theme_open;
+        let mut toggle_theme = false;
+        let mut close = false;
 
-                    let (entry, response) =
-                        ui.allocate_exact_size(vec2(RAIL_W, 72.0), Sense::click());
-                    let response = response.on_hover_text(format!(
-                        "{label}\n{detail}\nKlik untuk pindah akun · klik kanan untuk opsi"
-                    ));
-                    let sel_k = crate::motion::ease_out(
-                        ui.ctx().animate_bool_with_time(
-                            Id::new(("rail-sel", id.as_str())),
-                            selected,
-                            if crate::motion::enabled() { 0.18 } else { 0.0 },
-                        ),
-                    );
-                    if sel_k > 0.0 {
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                pos2(entry.left() + 6.0, entry.top() + 3.0),
-                                vec2(RAIL_W - 12.0, 66.0),
-                            ),
-                            CornerRadius::same(14),
-                            pal.selected.gamma_multiply(sel_k),
-                        );
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                pos2(entry.left(), entry.top() + 14.0 + 22.0 * (1.0 - sel_k)),
-                                vec2(3.0, 44.0 * sel_k),
-                            ),
-                            CornerRadius::same(2),
-                            pal.accent,
-                        );
-                    } else if response.hovered() {
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                pos2(entry.left() + 6.0, entry.top() + 3.0),
-                                vec2(RAIL_W - 12.0, 66.0),
-                            ),
-                            CornerRadius::same(14),
-                            pal.hover,
-                        );
-                    }
-
-                    let center = pos2(entry.center().x, entry.top() + 25.0);
-                    if let Some(tex) = &entry_data.avatar {
-                        // Real profile picture, clipped to a disc.
-                        let r = 19.0;
-                        let mut mesh = egui::Mesh::with_texture(tex.id());
-                        mesh.vertices.push(egui::epaint::Vertex {
-                            pos: center,
-                            uv: pos2(0.5, 0.5),
-                            color: Color32::WHITE,
-                        });
-                        let n = 40;
-                        for k in 0..=n {
-                            let a = k as f32 / n as f32 * std::f32::consts::TAU;
-                            mesh.vertices.push(egui::epaint::Vertex {
-                                pos: center + vec2(a.cos() * r, a.sin() * r),
-                                uv: pos2(0.5 + a.cos() * 0.5, 0.5 + a.sin() * 0.5),
-                                color: Color32::WHITE,
-                            });
-                            if k > 0 {
-                                mesh.indices.extend([0, k, k + 1]);
-                            }
+        egui::Area::new(Id::new("drawer"))
+            .fixed_pos(full.min)
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                let dim = ui.interact(full, Id::new("drawer-dim"), Sense::click());
+                ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha((110.0 * t) as u8));
+                let w = 300.0f32.min(full.width() - 40.0);
+                let panel = Rect::from_min_size(
+                    pos2(full.left() - w * (1.0 - t), full.top()),
+                    vec2(w, full.height()),
+                );
+                if dim.clicked() {
+                    if let Some(p) = dim.interact_pointer_pos() {
+                        if !panel.contains(p) {
+                            close = true;
                         }
-                        ui.painter().add(mesh);
-                    } else {
-                        ui.painter()
-                            .circle_filled(center, 19.0, theme::avatar_color(id.as_str()));
-                        ui.painter().text(
-                            center,
-                            Align2::CENTER_CENTER,
-                            initials,
-                            bold(13.0),
-                            Color32::WHITE,
-                        );
                     }
-                    let status = if connected {
+                }
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(panel).id_salt("drawer-panel"),
+                );
+                child.set_clip_rect(panel);
+                let ui = &mut child;
+                ui.painter().rect_filled(panel, 0.0, pal.rail);
+                ui.painter().vline(panel.right() - 0.5, panel.y_range(), Stroke::new(1.0, pal.line));
+                // swallow clicks on the panel itself
+                let _ = ui.interact(panel, Id::new("drawer-block"), Sense::click());
+
+                let x = panel.left() + 20.0;
+                let mut y = panel.top() + 24.0;
+                // active profile
+                if let Some(e) = entries.get(active) {
+                    draw_avatar(ui, pos2(x + 30.0, y + 30.0), 30.0, e.avatar.as_ref(), &e.initials, e.id.as_str());
+                    y += 74.0;
+                    ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, &e.label, bold(18.0), pal.text);
+                    y += 24.0;
+                    if !e.detail.is_empty() {
+                        ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, &e.detail, font(13.0), pal.dim);
+                        y += 22.0;
+                    }
+                    let (dot, word) = if e.connected {
+                        (theme::hex(0x25d366), "Connected")
+                    } else if e.ready {
+                        (theme::hex(0xf0b232), "Connecting…")
+                    } else {
+                        (pal.dim, "Not linked yet")
+                    };
+                    ui.painter().circle_filled(pos2(x + 5.0, y), 4.5, dot);
+                    ui.painter().text(pos2(x + 16.0, y), Align2::LEFT_CENTER, word, font(13.0), dot);
+                    y += 26.0;
+                }
+                ui.painter().hline(panel.left() + 20.0..=panel.right() - 20.0, y, Stroke::new(1.0, pal.line));
+                y += 10.0;
+
+                // accounts
+                for (i, e) in entries.iter().enumerate() {
+                    let row = Rect::from_min_size(pos2(panel.left() + 10.0, y), vec2(w - 20.0, 52.0));
+                    let resp = ui.interact(row, Id::new(("drawer-account", e.id.as_str())), Sense::click());
+                    let selected = i == active;
+                    if selected {
+                        ui.painter().rect_filled(row, CornerRadius::same(12), pal.selected);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(row, CornerRadius::same(12), pal.hover);
+                    }
+                    draw_avatar(ui, pos2(row.left() + 30.0, row.center().y), 19.0, e.avatar.as_ref(), &e.initials, e.id.as_str());
+                    let status = if e.connected {
                         theme::hex(0x25d366)
-                    } else if ready {
+                    } else if e.ready {
                         theme::hex(0xf0b232)
                     } else {
                         pal.dim
                     };
-                    ui.painter().circle_filled(
-                        pos2(center.x + 14.0, center.y + 14.0),
-                        5.5,
-                        pal.rail,
-                    );
-                    ui.painter()
-                        .circle_filled(pos2(center.x + 14.0, center.y + 14.0), 4.0, status);
-
-                    if unread > 0 {
-                        let text = if unread > 99 {
-                            "99+".to_string()
-                        } else {
-                            unread.to_string()
-                        };
-                        let badge_center = pos2(center.x - 15.0, center.y - 15.0);
-                        ui.painter().circle_filled(badge_center, 10.0, pal.badge);
-                        ui.painter().text(
-                            badge_center,
-                            Align2::CENTER_CENTER,
-                            text,
-                            bold(9.0),
-                            pal.on_badge,
-                        );
-                    }
-
-                    let short: String = label.chars().take(10).collect();
+                    ui.painter().circle_filled(pos2(row.left() + 44.0, row.center().y + 14.0), 5.5, pal.rail);
+                    ui.painter().circle_filled(pos2(row.left() + 44.0, row.center().y + 14.0), 4.0, status);
                     ui.painter().text(
-                        pos2(entry.center().x, entry.top() + 56.0),
-                        Align2::CENTER_CENTER,
-                        short,
-                        if selected { bold(11.0) } else { font(11.0) },
-                        if selected { pal.text } else { pal.dim },
+                        pos2(row.left() + 60.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        &e.label,
+                        if selected { bold(15.0) } else { font(15.0) },
+                        pal.text,
                     );
-
-                    if response.clicked() {
-                        pending = Some(Pending::Switch(id.clone()));
+                    if e.unread > 0 {
+                        let text = if e.unread > 99 { "99+".into() } else { e.unread.to_string() };
+                        let g = ui.painter().layout_no_wrap(text, bold(11.0), pal.on_badge);
+                        let bw = (g.size().x + 12.0).max(22.0);
+                        let br = Rect::from_center_size(pos2(row.right() - 14.0 - bw / 2.0, row.center().y), vec2(bw, 20.0));
+                        ui.painter().rect_filled(br, 10.0, pal.badge);
+                        ui.painter().galley(br.center() - g.size() / 2.0, g, pal.on_badge);
                     }
-                    let can_remove = account_count > 1 && can_edit_all;
-                    let can_edit = can_edit_all;
-                    response.context_menu(|ui| {
+                    if resp.clicked() {
+                        pending = Some(Pending::Switch(e.id.clone()));
+                        close = true;
+                    }
+                    let id = e.id.clone();
+                    let label = e.label.clone();
+                    let detail = e.detail.clone();
+                    let can_remove = account_count > 1 && can_edit;
+                    resp.context_menu(|ui| {
                         ui.set_min_width(220.0);
                         ui.label(egui::RichText::new(&label).font(bold(14.0)));
                         ui.label(egui::RichText::new(&detail).font(font(12.0)).color(pal.dim));
                         ui.separator();
                         if ui.button("Pindah ke akun ini").clicked() {
                             pending = Some(Pending::Switch(id.clone()));
+                            close = true;
                             ui.close();
                         }
-                        if ui
-                            .add_enabled(can_edit, egui::Button::new("Ganti label akun…"))
-                            .clicked()
-                        {
+                        if ui.add_enabled(can_edit, egui::Button::new("Ganti label akun…")).clicked() {
                             pending = Some(Pending::Rename(id.clone()));
+                            close = true;
                             ui.close();
                         }
-                        if ui
-                            .add_enabled(can_edit && i > 0, egui::Button::new("Pindah ke atas"))
-                            .clicked()
-                        {
+                        if ui.add_enabled(can_edit && i > 0, egui::Button::new("Pindah ke atas")).clicked() {
                             pending = Some(Pending::Move(id.clone(), true));
                             ui.close();
                         }
-                        if ui
-                            .add_enabled(
-                                can_edit && i + 1 < account_count,
-                                egui::Button::new("Pindah ke bawah"),
-                            )
-                            .clicked()
-                        {
+                        if ui.add_enabled(can_edit && i + 1 < account_count, egui::Button::new("Pindah ke bawah")).clicked() {
                             pending = Some(Pending::Move(id.clone(), false));
                             ui.close();
                         }
                         if ui.button(format!("Log out ({label})…")).clicked() {
                             pending = Some(Pending::Logout(id.clone()));
+                            close = true;
                             ui.close();
                         }
-                        if ui
-                            .add_enabled(
-                                can_remove,
-                                egui::Button::new(format!("Hapus akun ({label})…")),
-                            )
-                            .clicked()
-                        {
+                        if ui.add_enabled(can_remove, egui::Button::new(format!("Hapus akun ({label})…"))).clicked() {
                             pending = Some(Pending::Remove(id.clone()));
+                            close = true;
                             ui.close();
                         }
                     });
+                    y += 54.0;
                 }
-                ui.add_space(8.0);
+
+                // menu rows
+                let row_item = |ui: &mut Ui, y: f32, icon_glyph: &str, label: &str, right: Option<&str>, hot: bool| -> bool {
+                    let row = Rect::from_min_size(pos2(panel.left() + 10.0, y), vec2(w - 20.0, 44.0));
+                    let resp = ui.interact(row, Id::new(("drawer-row", label)), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(row, CornerRadius::same(10), pal.hover);
+                    }
+                    ui.painter().text(pos2(row.left() + 22.0, row.center().y), Align2::CENTER_CENTER, icon_glyph, font(16.0), pal.dim);
+                    ui.painter().text(
+                        pos2(row.left() + 50.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        if hot { bold(15.0) } else { font(15.0) },
+                        if hot { pal.accent } else { pal.text },
+                    );
+                    if let Some(r) = right {
+                        ui.painter().text(pos2(row.right() - 14.0, row.center().y), Align2::RIGHT_CENTER, r, font(13.0), pal.dim);
+                    }
+                    resp.clicked()
+                };
+
+                if row_item(ui, y, icon::ADD, "Add Account", None, false) && can_edit {
+                    pending = Some(Pending::Add);
+                    close = true;
+                }
+                y += 52.0;
+                ui.painter().hline(panel.left() + 20.0..=panel.right() - 20.0, y, Stroke::new(1.0, pal.line));
+                y += 10.0;
+                if row_item(ui, y, "\u{E74E}", "Backup", None, false) {
+                    pending = Some(Pending::Backup);
+                    close = true;
+                }
+                y += 46.0;
+                if row_item(ui, y, "\u{E777}", "Restore", None, false) {
+                    pending = Some(Pending::Restore);
+                    close = true;
+                }
+                y += 46.0;
+                if row_item(ui, y, "\u{E72C}", if update_hot { "Update!" } else { "Update" }, None, update_hot) {
+                    pending = Some(Pending::Update);
+                    close = true;
+                }
+                y += 46.0;
+                let theme_right = format!("{} ›", theme::choice().label());
+                if row_item(ui, y, "\u{E790}", "Theme", Some(&theme_right), false) {
+                    toggle_theme = true;
+                }
+                y += 46.0;
+                if theme_expanded {
+                    for c in theme::ThemeChoice::ALL {
+                        let row = Rect::from_min_size(pos2(panel.left() + 10.0, y), vec2(w - 20.0, 36.0));
+                        let resp = ui.interact(row, Id::new(("drawer-theme", c.key())), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(row, CornerRadius::same(10), pal.hover);
+                        }
+                        let on = theme::choice() == c;
+                        ui.painter().circle_stroke(pos2(row.left() + 58.0, row.center().y), 8.0, Stroke::new(1.5, if on { pal.accent } else { pal.dim }));
+                        if on {
+                            ui.painter().circle_filled(pos2(row.left() + 58.0, row.center().y), 4.0, pal.accent);
+                        }
+                        ui.painter().text(pos2(row.left() + 78.0, row.center().y), Align2::LEFT_CENTER, c.label(), font(14.0), pal.text);
+                        if resp.clicked() && theme::set_choice(c) {
+                            theme::setup_style(&ctx);
+                            ctx.request_repaint();
+                        }
+                        y += 38.0;
+                    }
+                    y += 4.0;
+                }
+                if row_item(ui, y, "\u{E713}", "Settings", None, false) {
+                    pending = Some(Pending::Settings);
+                    close = true;
+                }
+                y += 46.0;
+                if theme::choice() == theme::ThemeChoice::Original {
+                    let row = Rect::from_min_size(pos2(panel.left() + 10.0, y), vec2(w - 20.0, 44.0));
+                    let resp = ui.interact(row, Id::new("drawer-night"), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(row, CornerRadius::same(10), pal.hover);
+                    }
+                    ui.painter().text(pos2(row.left() + 22.0, row.center().y), Align2::CENTER_CENTER, "\u{E708}", font(16.0), pal.dim);
+                    ui.painter().text(pos2(row.left() + 50.0, row.center().y), Align2::LEFT_CENTER, "Night Mode", font(15.0), pal.text);
+                    // toggle switch
+                    let on = pal.dark;
+                    let sw = Rect::from_center_size(pos2(row.right() - 34.0, row.center().y), vec2(40.0, 22.0));
+                    ui.painter().rect_filled(sw, 11.0, if on { pal.accent } else { pal.field });
+                    ui.painter().circle_filled(
+                        pos2(if on { sw.right() - 11.0 } else { sw.left() + 11.0 }, sw.center().y),
+                        8.0,
+                        Color32::WHITE,
+                    );
+                    if resp.clicked() {
+                        pending = Some(Pending::NightMode);
+                    }
+                }
+
+                // version at the bottom
+                ui.painter().text(
+                    pos2(x, panel.bottom() - 44.0),
+                    Align2::LEFT_CENTER,
+                    "WhatsApp Dual",
+                    bold(13.0),
+                    pal.dim,
+                );
+                ui.painter().text(
+                    pos2(x, panel.bottom() - 24.0),
+                    Align2::LEFT_CENTER,
+                    format!("Version {}", env!("CARGO_PKG_VERSION")),
+                    font(12.0),
+                    pal.dim,
+                );
             });
-
-        // Tool buttons: backup / restore / update, above the add-account +.
-        let tools: [(&str, &str, Pending); 3] = [
-            ("Backup", "Export backup semua akun (terenkripsi password)", Pending::Backup),
-            ("Restore", "Restore backup (pindah laptop tanpa scan QR ulang)", Pending::Restore),
-            (
-                if self.update_available.is_some() { "Update!" } else { "Update" },
-                "Cek & install update (data akun tetap aman)",
-                Pending::Update,
-            ),
-        ];
-        for (i, (label, hover, action)) in tools.into_iter().enumerate() {
-            let center = pos2(
-                rect.center().x,
-                rect.bottom() - 64.0 - (2 - i) as f32 * 38.0 - 19.0,
-            );
-            let btn_rect = Rect::from_center_size(center, vec2(RAIL_W - 12.0, 32.0));
-            let resp = ui
-                .interact(btn_rect, Id::new(("rail-tool", label)), Sense::click())
-                .on_hover_text(hover);
-            let hot = label == "Update!";
-            ui.painter().rect_filled(
-                btn_rect,
-                CornerRadius::same(10),
-                if hot {
-                    pal.accent
-                } else if resp.hovered() {
-                    pal.hover
-                } else {
-                    pal.selected
-                },
-            );
-            ui.painter().text(
-                center,
-                Align2::CENTER_CENTER,
-                label,
-                bold(11.0),
-                if hot { pal.on_accent } else { pal.text },
-            );
-            if resp.clicked() {
-                pending = Some(action);
-            }
+        if toggle_theme {
+            self.drawer_theme_open = !self.drawer_theme_open;
         }
-
-        let add_center = pos2(rect.center().x, rect.bottom() - 32.0);
-        let add_rect = Rect::from_center_size(add_center, vec2(44.0, 44.0));
-        let add = ui.interact(add_rect, Id::new("account-add"), Sense::click());
-        let add_enabled = self.registry_error.is_none();
-        ui.painter().circle_filled(
-            add_center,
-            20.0,
-            if add_enabled && add.hovered() {
-                pal.accent
-            } else {
-                pal.selected
-            },
-        );
-        ui.painter().text(
-            add_center,
-            Align2::CENTER_CENTER,
-            icon::ADD,
-            font(17.0),
-            if add_enabled && add.hovered() {
-                pal.on_accent
-            } else {
-                pal.text
-            },
-        );
-        let add = add.on_hover_text(if add_enabled {
-            "Tambah akun WhatsApp (scan QR baru; akun lain tetap login)"
-        } else {
-            "Tambah akun dimatikan karena registry gagal dimuat"
-        });
-        if add_enabled && add.clicked() {
-            pending = Some(Pending::Add);
+        if close {
+            self.drawer_open = false;
         }
         pending
     }
@@ -1555,8 +1641,7 @@ impl backend::App for MultiApp {
     fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let full = ui.max_rect();
-        let rail = Rect::from_min_size(full.min, vec2(RAIL_W, full.height()));
-        let main = Rect::from_min_max(pos2(rail.right(), full.top()), full.max);
+        let main = full;
 
         let modal = self.dialog.is_some() || self.registry_error.is_some();
         if modal && !self.dialog_focus_surrendered {
@@ -1573,23 +1658,6 @@ impl backend::App for MultiApp {
             self.dialog_focus_surrendered = false;
         }
 
-        let pending = {
-            let mut rail_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(rail)
-                    .id_salt("account-switcher"),
-            );
-            rail_ui.set_clip_rect(rail);
-            if modal {
-                rail_ui.disable();
-            }
-            self.rail(&mut rail_ui, rail)
-        };
-        if let Some(pending) = pending {
-            if !modal {
-                self.handle_pending(&ctx, pending);
-            }
-        }
 
         if self.registry_error.is_some() {
             // Fail closed: show why, never a possibly-wrong account.
@@ -1635,6 +1703,11 @@ impl backend::App for MultiApp {
                 let a = (1.0 - crate::motion::ease_out(t)) * 0.55;
                 ui.painter().rect_filled(main, 0.0, pal.panel.gamma_multiply(a));
                 ctx.request_repaint();
+            }
+        }
+        if !modal {
+            if let Some(pending) = self.drawer_ui(ui, full) {
+                self.handle_pending(&ctx, pending);
             }
         }
         if self.dialog.is_none() {

@@ -447,6 +447,11 @@ pub fn font(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
+/// The italic serif inside the BBM-style D/R status boxes (Georgia bold italic on Windows).
+pub fn bbm_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bbm".into()))
+}
+
 fn fonts_dir() -> PathBuf {
     let win = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
     win.join("Fonts")
@@ -507,7 +512,15 @@ pub fn font_definitions() -> FontDefinitions {
     }
     mono.extend(prop.iter().cloned());
     fonts.families.insert(FontFamily::Monospace, mono);
-    fonts.families.insert(FontFamily::Name("bold".into()), boldf);
+    fonts.families.insert(FontFamily::Name("bold".into()), boldf.clone());
+    // Georgia bold italic: the closest Windows match for the BBM D/R lettering
+    let mut bbm = vec![];
+    if let Some(b) = read_first(&["georgiaz.ttf", "georgiai.ttf", "georgiab.ttf", "georgia.ttf"]) {
+        fonts.font_data.insert("bbm-serif".into(), Arc::new(FontData::from_owned(b)));
+        bbm.push("bbm-serif".to_string());
+    }
+    bbm.extend(boldf);
+    fonts.families.insert(FontFamily::Name("bbm".into()), bbm);
     fonts
 }
 

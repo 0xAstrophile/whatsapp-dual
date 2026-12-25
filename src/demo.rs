@@ -71,7 +71,7 @@ pub fn store() -> Store {
     photo.media = Some(Media { thumb: gradient_jpeg(320, 240, [135, 206, 235], [255, 160, 122]), w: 1600, h: 1200, ..Default::default() });
     c.upsert(photo);
     let mut r = mk(true, "", 3500, "Wow, where is that?");
-    r.status = Status::Read;
+    r.status = Status::Delivered;
     c.upsert(r);
     let mut q = mk(false, dana, 600, "Near Mitzpe Ramon. We should go together sometime");
     q.quote = Some(Quote { id: "DEMO0005".into(), sender: s.me.clone(), text: "Wow, where is that?".into() });
@@ -86,6 +86,13 @@ pub fn store() -> Store {
     st.kind = Kind::Sticker;
     st.media = Some(Media { hash: "demo-anim".into(), w: 512, h: 512, ..Default::default() });
     c.upsert(st);
+    // one of each outgoing status, so the BBM boxes show in the demo
+    let mut sent = mk(true, "", 300, "Sending you the photos now");
+    sent.status = Status::Sent;
+    c.upsert(sent);
+    let mut pend = mk(true, "", 290, "And the route we took");
+    pend.status = Status::Pending;
+    c.upsert(pend);
     s.chats.insert(dana.into(), c);
 
     // A family group with several senders
