@@ -10,6 +10,9 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
 
 pub const TITLE: &str = "WhatsApp-rs";
+/// Name Windows shows as the toast sender. The AUMID stays the historical one
+/// so existing Windows notification settings keep applying.
+pub const NOTIFY_NAME: &str = "WhatsApp Dual";
 const AUMID: &str = "whatsapp-rs.Messages";
 
 fn wide(s: &str) -> Vec<u16> {
@@ -184,14 +187,87 @@ pub fn register_notifications() {
         let _ = std::fs::write(&icon, png);
     }
     let key = format!(r"Software\Classes\AppUserModelId\{AUMID}");
-    set(&key, Some("DisplayName"), TITLE);
+    set(&key, Some("DisplayName"), NOTIFY_NAME);
     set(&key, Some("IconUri"), &icon.to_string_lossy());
     if let Ok(exe) = std::env::current_exe() {
         set(r"Software\Classes\whatsapprs", None, "URL:WhatsApp (Rust)");
         set(r"Software\Classes\whatsapprs", Some("URL Protocol"), "");
         set(r"Software\Classes\whatsapprs\shell\open\command", None, &format!("\"{}\" \"%1\"", exe.display()));
+        ensure_toast_shortcut(&exe, &icon);
+    }
+    // Bind this process to the same identity the toasts are addressed to.
+    // Without an explicit AUMID *and* a Start-menu shortcut carrying it,
+    // Windows treats an unpackaged app's toasts as anonymous: on Ximena's
+    // laptop they rendered as a generic "WhatsApp-rs / New notification"
+    // card with the sender, message and reply box stripped.
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+            &HSTRING::from(AUMID),
+        );
     }
 }
+
+/// Creates/repairs the Start-menu shortcut Windows requires before it will
+/// render rich toasts for an unpackaged app: the shortcut must carry
+/// `System.AppUserModel.ID` equal to our AUMID. The NSIS installer creates a
+/// plain shortcut without that property, so do it here on every start
+/// (idempotent; also repairs installs made by older versions).
+fn ensure_toast_shortcut(exe: &std::path::Path, icon: &std::path::Path) {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{GUID, Interface, PCWSTR};
+
+    let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let dir = std::path::PathBuf::from(appdata)
+        .join(r"Microsoft\Windows\Start Menu\Programs\WhatsApp Dual");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let link_path = dir.join("WhatsApp Dual.lnk");
+    let r: windows::core::Result<()> = (|| unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(PCWSTR(wide(&exe.to_string_lossy()).as_ptr()))?;
+        if let Some(parent) = exe.parent() {
+            link.SetWorkingDirectory(PCWSTR(wide(&parent.to_string_lossy()).as_ptr()))?;
+        }
+        link.SetDescription(PCWSTR(wide(NOTIFY_NAME).as_ptr()))?;
+        link.SetIconLocation(PCWSTR(wide(&icon.to_string_lossy()).as_ptr()), 0)?;
+        // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5.
+        let store: IPropertyStore = link.cast()?;
+        let key = PROPERTYKEY {
+            fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+            pid: 5,
+        };
+        // VT_LPWSTR PROPVARIANT built raw (the generated union fields are
+        // ManuallyDrop); the string only has to live for the SetValue call,
+        // the property store copies it, and nothing here owns it afterwards.
+        let aumid = wide(AUMID);
+        let mut raw = [0usize; 3];
+        raw[0] = 31; // vt = VT_LPWSTR, reserved fields zero
+        raw[1] = aumid.as_ptr() as usize;
+        let value: PROPVARIANT = std::mem::transmute_copy(&raw);
+        store.SetValue(&key, &value)?;
+        std::mem::forget(value);
+        store.Commit()?;
+        let file: IPersistFile = link.cast()?;
+        file.Save(PCWSTR(wide(&link_path.to_string_lossy()).as_ptr()), true)?;
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        Ok(())
+    })();
+    if let Err(e) = r {
+        log::warn!("notification shortcut: {e}");
+    }
+}
+
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
@@ -252,21 +328,71 @@ fn picked_reply(args: &windows::core::Ref<windows::core::IInspectable>) -> Optio
     Some(v.cast::<IPropertyValue>().ok()?.GetString().ok()?.to_string())
 }
 
-fn toast_xml(title: &str, body: &str, sound: bool) -> String {
+fn file_uri(path: &std::path::Path) -> String {
+    let p = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file:///");
+    for c in p.chars() {
+        match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '/' | ':' | '.' | '-' | '_' | '~' => out.push(c),
+            _ => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out += &format!("%{b:02X}");
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rich toast: sender as the title, message preview as the body, the
+/// receiving account as attribution, chat avatar as the app logo when we
+/// have one cached, then reply box + Reply / Mute / Mark as read.
+/// `level` degrades gracefully: 0 = everything, 1 = reply only,
+/// 2 = plain title/body. A fallback still says who wrote what.
+fn toast_xml(
+    title: &str,
+    body: &str,
+    attribution: &str,
+    avatar: Option<&std::path::Path>,
+    sound: bool,
+    level: u8,
+) -> String {
     let mut x = String::new();
     x += r#"<toast activationType="foreground" arguments="open">"#;
     x += r#"<visual><binding template="ToastGeneric">"#;
+    if let Some(a) = avatar {
+        x += &format!(
+            r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#,
+            esc(&file_uri(a))
+        );
+    }
     x += &format!("<text>{}</text>", esc(title));
     x += &format!("<text>{}</text>", esc(body));
-    x += "</binding></visual>";
-    x += r#"<actions><input id="reply" type="text" placeHolderContent="Reply…"/>"#;
-    x += r#"<action content="Reply" arguments="reply" activationType="foreground" hint-inputId="reply"/>"#;
-    x += r#"<input id="time" type="selection" title="Mute this chat for" defaultInput="1h">"#;
-    for (id, label, _) in MUTE_TIMES {
-        x += &format!(r#"<selection id="{id}" content="{label}"/>"#);
+    if !attribution.trim().is_empty() {
+        x += &format!(
+            r#"<text placement="attribution">{}</text>"#,
+            esc(attribution.trim())
+        );
     }
-    x += r#"</input><action content="Mute" arguments="mute" activationType="foreground"/>"#;
-    x += r#"<action content="Mark as read" arguments="read" activationType="foreground"/></actions>"#;
+    x += "</binding></visual>";
+    if level < 2 {
+        // Inputs first, then buttons: the canonical order the Windows
+        // toast schema examples use.
+        x += r#"<actions><input id="reply" type="text" placeHolderContent="Reply…"/>"#;
+        if level == 0 {
+            x += r#"<input id="time" type="selection" title="Mute this chat for" defaultInput="1h">"#;
+            for (id, label, _) in MUTE_TIMES {
+                x += &format!(r#"<selection id="{id}" content="{label}"/>"#);
+            }
+            x += "</input>";
+        }
+        x += r#"<action content="Reply" arguments="reply" activationType="foreground" hint-inputId="reply"/>"#;
+        if level == 0 {
+            x += r#"<action content="Mute" arguments="mute" activationType="foreground"/>"#;
+        }
+        x += r#"<action content="Mark as read" arguments="read" activationType="foreground"/></actions>"#;
+    }
     if !sound {
         x += r#"<audio silent="true"/>"#;
     }
@@ -281,62 +407,84 @@ pub fn notify(
     title: &str,
     body: &str,
     chat: &str,
+    avatar: Option<&std::path::Path>,
     sound: bool,
 ) {
-    let title = if account_label.trim().is_empty() {
-        title.to_string()
-    } else {
-        format!("[{}] {}", account_label.trim(), title)
-    };
-    let x = toast_xml(&title, body, sound);
-    let r: windows::core::Result<()> = (|| {
-        let doc = XmlDocument::new()?;
-        doc.LoadXml(&HSTRING::from(x))?;
-        let toast = ToastNotification::CreateToastNotification(&doc)?;
-        let jid = chat.to_string();
-        let account = account_id.clone();
-        toast.Activated(&TypedEventHandler::new(move |_, args| {
-            let picked = if let Some(text) = picked_reply(&args) {
-                if !text.trim().is_empty() {
-                    TOAST_REPLIES.lock().unwrap().push((account.clone(), jid.clone(), text));
-                }
-                true
-            } else if let Some(time) = picked_mute(&args) {
-                TOAST_MUTES.lock().unwrap().push((account.clone(), jid.clone(), time));
-                true
-            } else if clicked(&args, "read") {
-                TOAST_READS.lock().unwrap().push((account.clone(), jid.clone()));
-                true
-            } else if clicked(&args, "open") {
-                TOAST_OPENS.lock().unwrap().push((account.clone(), jid.clone()));
-                TRAY_SHOW.store(true, std::sync::atomic::Ordering::SeqCst);
-                true
-            } else {
-                false
-            };
-            if let (true, Some(wake)) = (picked, TOAST_WAKE.get()) {
-                wake();
+    let avatar = avatar.filter(|a| a.is_file());
+    // Try the rich toast first; if Windows rejects it, degrade step by step
+    // instead of failing silently (or, worse, showing a generic card).
+    let mut last_err = None;
+    for level in 0..=2u8 {
+        let x = toast_xml(title, body, account_label, avatar, sound, level);
+        match show_toast(account_id, chat, &x) {
+            Ok(()) => return,
+            Err(e) => {
+                log::warn!("notification level {level}: {e}");
+                last_err = Some(e);
             }
-            Ok(())
-        }))?;
-        let key = format!("{}:{}", account_id.as_str(), chat);
-        // Group = account (so one account's toasts can be purged on
-        // logout/remove); tag = stable hash of the chat, never truncated
-        // into a collision with another chat/account.
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in chat.bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
         }
-        toast.SetGroup(&HSTRING::from(account_id.as_str()))?;
-        toast.SetTag(&HSTRING::from(format!("{h:016x}")))?;
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&toast)?;
-        TOASTS.lock().unwrap().insert(key, toast);
-        Ok(())
-    })();
-    if let Err(e) = r {
-        log::warn!("notification: {e}");
     }
+    if let Some(e) = last_err {
+        log::warn!("notification failed entirely: {e}");
+    }
+}
+
+fn show_toast(
+    account_id: &crate::accounts::AccountId,
+    chat: &str,
+    xml: &str,
+) -> windows::core::Result<()> {
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(xml))?;
+    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    let jid = chat.to_string();
+    let account = account_id.clone();
+    toast.Activated(&TypedEventHandler::new(move |_, args| {
+        let picked = if let Some(text) = picked_reply(&args) {
+            if !text.trim().is_empty() {
+                TOAST_REPLIES.lock().unwrap().push((account.clone(), jid.clone(), text));
+            }
+            true
+        } else if let Some(time) = picked_mute(&args) {
+            TOAST_MUTES.lock().unwrap().push((account.clone(), jid.clone(), time));
+            true
+        } else if clicked(&args, "read") {
+            TOAST_READS.lock().unwrap().push((account.clone(), jid.clone()));
+            true
+        } else if clicked(&args, "open") {
+            TOAST_OPENS.lock().unwrap().push((account.clone(), jid.clone()));
+            TRAY_SHOW.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        } else {
+            false
+        };
+        if let (true, Some(wake)) = (picked, TOAST_WAKE.get()) {
+            wake();
+        }
+        Ok(())
+    }))?;
+    let key = format!("{}:{}", account_id.as_str(), chat);
+    // Group = account (so one account's toasts can be purged on
+    // logout/remove); tag = stable hash of the chat, never truncated
+    // into a collision with another chat/account.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in chat.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    toast.SetGroup(&HSTRING::from(account_id.as_str()))?;
+    toast.SetTag(&HSTRING::from(format!("{h:016x}")))?;
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?;
+    if let Ok(setting) = notifier.Setting() {
+        // 0 = Enabled; anything else means Windows itself is suppressing
+        // banners for this identity, which no XML can fix.
+        if setting.0 != 0 {
+            log::warn!("notification setting for {AUMID}: {}", setting.0);
+        }
+    }
+    notifier.Show(&toast)?;
+    TOASTS.lock().unwrap().insert(key, toast);
+    Ok(())
 }
 
 /// Drops every queued/live notification for one account (logout/remove), so
@@ -737,10 +885,47 @@ mod tests {
 
     #[test]
     fn toast_is_valid_xml() {
-        let doc = XmlDocument::new().unwrap();
-        doc.LoadXml(&HSTRING::from(toast_xml("A & B <x>", "it's \"fine\"", false))).unwrap();
-        assert_eq!(doc.GetElementsByTagName(&HSTRING::from("selection")).unwrap().Length().unwrap(), 5);
-        // Mute and Mark as read
-        assert_eq!(doc.GetElementsByTagName(&HSTRING::from("action")).unwrap().Length().unwrap(), 2);
+        for level in 0..=2u8 {
+            let xml = toast_xml(
+                "A & B <x>",
+                "it's \"fine\"",
+                "Akun 1 · +62 812",
+                Some(std::path::Path::new(r"C:\Users\A B\avatars\x y.jpg")),
+                false,
+                level,
+            );
+            let doc = XmlDocument::new().unwrap();
+            doc.LoadXml(&HSTRING::from(xml.clone())).unwrap();
+            let count = |tag: &str| {
+                doc.GetElementsByTagName(&HSTRING::from(tag)).unwrap().Length().unwrap()
+            };
+            // Sender, preview and account attribution are always present:
+            // a toast must never degrade to a generic "New notification".
+            assert!(xml.contains("A &amp; B &lt;x&gt;"), "level {level}: {xml}");
+            assert!(xml.contains("Akun 1"), "level {level}: {xml}");
+            assert_eq!(count("text"), 3, "level {level}");
+            assert_eq!(count("image"), 1, "level {level}");
+            match level {
+                // Reply + Mute + Mark as read, reply box + mute selection.
+                0 => {
+                    assert_eq!(count("action"), 3);
+                    assert_eq!(count("input"), 2);
+                    assert_eq!(count("selection"), 5);
+                    assert!(xml.contains(r#"hint-inputId="reply""#));
+                }
+                1 => {
+                    assert_eq!(count("action"), 2);
+                    assert_eq!(count("input"), 1);
+                }
+                _ => {
+                    assert_eq!(count("action"), 0);
+                    assert_eq!(count("input"), 0);
+                }
+            }
+        }
+        assert_eq!(
+            file_uri(std::path::Path::new(r"C:\Users\A B\x.jpg")),
+            "file:///C:/Users/A%20B/x.jpg"
+        );
     }
 }

@@ -857,7 +857,7 @@ impl App {
         };
         let demo_toast = demo && initial && std::env::args().any(|a| a == "--notify");
         if demo_toast {
-            crate::sys::notify(&profile.id, &profile.label, "Dana Levi", "Are we still on for tonight?", "972501111111@s.whatsapp.net", false);
+            crate::sys::notify(&profile.id, &profile.label, "Dana Levi", "Are we still on for tonight?", "972501111111@s.whatsapp.net", None, false);
         }
         let ready = demo || !store.me.is_empty();
         let mut settings = Settings::load_from(&data_dir);
@@ -1944,7 +1944,7 @@ impl App {
                             };
                             let key = self.chat_sound_key(&chat).to_string();
                             let file = sound_file(&self.data_dir, &key);
-                            crate::sys::notify(&self.account_id, &self.toast_label(), &cname, &body, &chat, file.is_none() && key != "none");
+                            crate::sys::notify(&self.account_id, &self.toast_label(), &cname, &body, &chat, Some(&avatar_path(&self.data_dir, &chat)), file.is_none() && key != "none");
                             if let Some(p) = file {
                                 crate::sys::play_sound(&p);
                             }
@@ -1997,7 +1997,7 @@ impl App {
                         let cname = self.store.chat_name(c);
                         let key = self.chat_sound_key(&chat).to_string();
                         let file = sound_file(&self.data_dir, &key);
-                        crate::sys::notify(&self.account_id, &self.toast_label(), &cname, &body, &chat, file.is_none() && key != "none");
+                        crate::sys::notify(&self.account_id, &self.toast_label(), &cname, &body, &chat, Some(&avatar_path(&self.data_dir, &chat)), file.is_none() && key != "none");
                         if let Some(p) = file {
                             crate::sys::play_sound(&p);
                         }
