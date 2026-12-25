@@ -1,0 +1,6 @@
+{
+  "version": "0.2.8-dual.2",
+  "url": "https://github.com/0xAstrophile/whatsapp-dual/releases/download/v0.2.8-dual.2/WhatsApp-Dual-Setup-MSVC-v2.exe",
+  "sha256": "REPLACE_WITH_SHA256_OF_THE_SETUP_EXE",
+  "notes": "DPAPI-encrypted local data, password backup/restore, one-click updates."
+}

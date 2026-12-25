@@ -1,0 +1,26 @@
+WhatsApp Dual Account 0.2.8-dual.2
+
+1. Run WhatsApp-Dual-Setup-MSVC-v2.exe and finish the installer.
+   Shortcuts are created on the Desktop and in the Start Menu.
+2. Open the green "WhatsApp Dual" shortcut.
+3. Scan the first account QR from WhatsApp on your phone:
+   Linked devices > Link a device.
+4. For the second account, click + on the left rail and scan the
+   second number's QR. Switch accounts by clicking an avatar or
+   pressing Ctrl+1 / Ctrl+2.
+5. Backup / Restore / Update buttons are on the left rail, above +.
+   - Backup exports all accounts into one password-encrypted file.
+   - Restore applies a backup on next startup (no QR re-scan needed).
+   - Update checks GitHub Releases and only installs after you click.
+
+Local data: chats/settings/registry are DPAPI-encrypted at rest; the
+session database is encrypted when the app is closed cleanly and is
+plaintext while the app runs. Caches and logs remain plaintext.
+
+If the app fails to open, an error dialog appears. Details are in
+%APPDATA%\whatsapp-rs\startup.log.
+
+IMPORTANT:
+- This is an unofficial WhatsApp client; restriction/ban risk remains.
+- Test first with a spare number.
+- Calls, Status and Channels are not available.
