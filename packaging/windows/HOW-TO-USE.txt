@@ -1,4 +1,4 @@
-WhatsApp Dual Account 0.2.8-dual.6
+WhatsApp Dual Account 0.2.8-dual.7
 
 1. Run WhatsApp-Dual-Setup-MSVC-v2.exe and finish the installer.
    Shortcuts are created on the Desktop and in the Start Menu.

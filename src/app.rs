@@ -7984,21 +7984,21 @@ fn draw_status_badge(p: &egui::Painter, center: egui::Pos2, size: f32, s: Status
     match s {
         Status::Delivered | Status::Read => {
             let letter = if s == Status::Delivered { "D" } else { "R" };
-            p.text(center + off, Align2::CENTER_CENTER, letter, bbm_font(size * 0.86), shadow);
-            p.text(center, Align2::CENTER_CENTER, letter, bbm_font(size * 0.86), white);
+            p.text(center + off, Align2::CENTER_CENTER, letter, bbm_font(size * 0.70), shadow);
+            p.text(center, Align2::CENTER_CENTER, letter, bbm_font(size * 0.70), white);
         }
         Status::Error => {
-            p.text(center + off, Align2::CENTER_CENTER, "!", bold(size * 0.8), shadow);
-            p.text(center, Align2::CENTER_CENTER, "!", bold(size * 0.8), white);
+            p.text(center + off, Align2::CENTER_CENTER, "!", bold(size * 0.66), shadow);
+            p.text(center, Align2::CENTER_CENTER, "!", bold(size * 0.66), white);
         }
         Status::Played => {
-            let t = size * 0.24;
+            let t = size * 0.21;
             let tri = |o: egui::Vec2| vec![center + o + vec2(-t * 0.7, -t), center + o + vec2(-t * 0.7, t), center + o + vec2(t, 0.0)];
             p.add(egui::Shape::convex_polygon(tri(off), shadow, Stroke::NONE));
             p.add(egui::Shape::convex_polygon(tri(vec2(0.0, 0.0)), white, Stroke::NONE));
         }
         Status::Sent => {
-            let w = size * 0.58;
+            let w = size * 0.52;
             let h = w * 0.72;
             let pts = |o: egui::Vec2| {
                 vec![center + o + vec2(-w / 2.0, h * 0.05), center + o + vec2(-w * 0.12, h / 2.0), center + o + vec2(w / 2.0, -h / 2.0)]
@@ -8007,7 +8007,7 @@ fn draw_status_badge(p: &egui::Painter, center: egui::Pos2, size: f32, s: Status
             p.add(egui::Shape::line(pts(vec2(0.0, 0.0)), Stroke::new((size * 0.11).max(1.4), white)));
         }
         Status::Pending => {
-            let rad_c = size * 0.27;
+            let rad_c = size * 0.24;
             for (o, col) in [(off, shadow), (vec2(0.0, 0.0), white)] {
                 p.circle_stroke(center + o, rad_c, Stroke::new((size * 0.075).max(1.1), col));
                 p.add(egui::Shape::line(
