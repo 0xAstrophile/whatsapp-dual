@@ -20,6 +20,20 @@
   </p>
 </div>
 
+## Screenshots
+
+![WhatsApp Dual main window](docs/screenshots/screenshot-main.png)
+
+*Two accounts in one window, each with its own unread badge.*
+
+![WhatsApp Dual dark theme](docs/screenshots/screenshot-dark.png)
+
+*Dark theme, second account selected.*
+
+![Password-encrypted backup](docs/screenshots/screenshot-backup.png)
+
+*Password-encrypted backup and restore.*
+
 > [!IMPORTANT]
 > **Fork: multi-account (dual-account) account switcher.** This fork is based on
 > [Daniel-Geron/Whatsapp-rs](https://github.com/Daniel-Geron/Whatsapp-rs) **v0.2.8**
