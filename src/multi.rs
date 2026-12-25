@@ -1142,10 +1142,19 @@ impl MultiApp {
                 let card = pal.window;
                 egui::Frame::popup(ui.style())
                     .fill(card)
-                    .inner_margin(18.0)
-                    .corner_radius(12.0)
+                    .inner_margin(20.0)
+                    .corner_radius(16.0)
+                    .stroke(Stroke::new(1.0, pal.line))
                     .show(ui, |ui| {
                         ui.set_width(420.0_f32.min(screen.width() - 80.0));
+                        // dialog surfaces follow the drawer/theme language (visual 8)
+                        ui.style_mut().spacing.button_padding = vec2(16.0, 8.0);
+                        ui.style_mut().spacing.interact_size.y = 36.0;
+                        let v = &mut ui.style_mut().visuals;
+                        v.widgets.inactive.corner_radius = CornerRadius::same(255);
+                        v.widgets.hovered.corner_radius = CornerRadius::same(255);
+                        v.widgets.active.corner_radius = CornerRadius::same(255);
+                        ui.style_mut().visuals.extreme_bg_color = pal.field;
                         match dialog {
                             Dialog::Add { mut label } => {
                                 ui.label(egui::RichText::new("Tambah akun WhatsApp").font(bold(17.0)).color(pal.text));
@@ -1333,7 +1342,7 @@ impl MultiApp {
                                     if ui.button("Batal").clicked() {
                                         close = true;
                                     }
-                                    if ui.add_enabled(valid, egui::Button::new("Export backup")).clicked() {
+                                    if ui.add_enabled(valid, egui::Button::new(egui::RichText::new("Export backup").color(pal.on_accent)).fill(pal.accent)).clicked() {
                                         act = Some(Act::ExportBackup(path.clone().unwrap(), password.clone()));
                                     }
                                 });
@@ -1367,7 +1376,7 @@ impl MultiApp {
                                     if ui.button("Batal").clicked() {
                                         close = true;
                                     }
-                                    if ui.add_enabled(valid, egui::Button::new("Restore (timpa data sekarang)")).clicked() {
+                                    if ui.add_enabled(valid, egui::Button::new(egui::RichText::new("Restore (timpa data sekarang)").color(pal.on_accent)).fill(pal.accent)).clicked() {
                                         act = Some(Act::ImportBackup(path.clone().unwrap(), password.clone()));
                                     }
                                 });

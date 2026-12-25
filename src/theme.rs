@@ -447,10 +447,6 @@ pub fn font(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-/// The italic serif inside the BBM-style D/R status boxes (Georgia bold italic on Windows).
-pub fn bbm_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("bbm".into()))
-}
 
 fn fonts_dir() -> PathBuf {
     let win = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
@@ -513,14 +509,6 @@ pub fn font_definitions() -> FontDefinitions {
     mono.extend(prop.iter().cloned());
     fonts.families.insert(FontFamily::Monospace, mono);
     fonts.families.insert(FontFamily::Name("bold".into()), boldf.clone());
-    // Georgia bold italic: the closest Windows match for the BBM D/R lettering
-    let mut bbm = vec![];
-    if let Some(b) = read_first(&["georgiaz.ttf", "georgiai.ttf", "georgiab.ttf", "georgia.ttf"]) {
-        fonts.font_data.insert("bbm-serif".into(), Arc::new(FontData::from_owned(b)));
-        bbm.push("bbm-serif".to_string());
-    }
-    bbm.extend(boldf);
-    fonts.families.insert(FontFamily::Name("bbm".into()), bbm);
     fonts
 }
 
@@ -539,7 +527,15 @@ pub fn setup_style(ctx: &egui::Context) {
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
             s.spacing.button_padding = egui::vec2(12.0, 6.0);
             s.spacing.interact_size.y = 30.0;
-            s.spacing.scroll = egui::style::ScrollStyle::floating();
+            s.spacing.scroll = egui::style::ScrollStyle {
+                floating: true,
+                bar_width: 8.0,
+                floating_width: 4.0,
+                floating_allocated_width: 0.0,
+                bar_inner_margin: 2.0,
+                handle_min_length: 36.0,
+                ..egui::style::ScrollStyle::floating()
+            };
             let v = &mut s.visuals;
             v.panel_fill = p.panel;
             v.window_fill = p.window;
@@ -549,8 +545,8 @@ pub fn setup_style(ctx: &egui::Context) {
             v.selection.bg_fill = p.selected;
             v.selection.stroke = Stroke::new(1.0, p.accent);
             v.text_cursor.stroke = Stroke::new(2.0, p.accent);
-            v.window_corner_radius = CornerRadius::same(10);
-            v.menu_corner_radius = CornerRadius::same(8);
+            v.window_corner_radius = CornerRadius::same(14);
+            v.menu_corner_radius = CornerRadius::same(10);
             v.window_stroke = Stroke::new(1.0, p.line);
             v.popup_shadow = egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(60) };
             v.window_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 20, spread: 0, color: Color32::from_black_alpha(80) };

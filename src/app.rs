@@ -98,6 +98,35 @@ enum Avatar {
     Tex(TextureHandle),
 }
 
+/// Image clipped to a rounded rect (visual 1), drawn as a textured triangle fan.
+fn rounded_image(p: &egui::Painter, tex: egui::TextureId, r: Rect, radius: f32) {
+    let rad = radius.min(r.width() / 2.0).min(r.height() / 2.0);
+    let mut pts: Vec<egui::Pos2> = Vec::new();
+    let corners = [
+        (pos2(r.right() - rad, r.top() + rad), -90.0f32),
+        (pos2(r.right() - rad, r.bottom() - rad), 0.0),
+        (pos2(r.left() + rad, r.bottom() - rad), 90.0),
+        (pos2(r.left() + rad, r.top() + rad), 180.0),
+    ];
+    for (c, start) in corners {
+        for i in 0..=6 {
+            let a = (start + i as f32 * 15.0).to_radians();
+            pts.push(c + vec2(rad * a.cos(), rad * a.sin()));
+        }
+    }
+    let mut mesh = egui::epaint::Mesh::with_texture(tex);
+    let center = r.center();
+    mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: pos2((center.x - r.left()) / r.width(), (center.y - r.top()) / r.height()), color: Color32::WHITE });
+    for q in &pts {
+        mesh.vertices.push(egui::epaint::Vertex { pos: *q, uv: pos2((q.x - r.left()) / r.width(), (q.y - r.top()) / r.height()), color: Color32::WHITE });
+    }
+    for i in 1..pts.len() {
+        mesh.indices.extend_from_slice(&[0, i as u32, i as u32 + 1]);
+    }
+    mesh.indices.extend_from_slice(&[0, pts.len() as u32, 1]);
+    p.add(egui::Shape::mesh(mesh));
+}
+
 struct Attach {
     chat: String,
     files: Vec<PathBuf>,
@@ -2271,7 +2300,7 @@ impl App {
             let shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
             let prev = i.consume_key(shift, Key::Tab) || i.consume_key(egui::Modifiers::CTRL, Key::PageUp);
             let next = i.consume_key(egui::Modifiers::CTRL, Key::Tab) || i.consume_key(egui::Modifiers::CTRL, Key::PageDown);
-            (prev, next, i.consume_key(shift, Key::F), i.consume_key(egui::Modifiers::CTRL, Key::F))
+            (prev, next, i.consume_key(shift, Key::F) || i.consume_key(egui::Modifiers::CTRL, Key::K), i.consume_key(egui::Modifiers::CTRL, Key::F))
         });
         if prev || next {
             let list = self.visible_chats();
@@ -3896,10 +3925,10 @@ impl App {
         // archived row
         let archived_count = self.store.chats.values().filter(|c| c.archived && !c.hidden && (!c.messages.is_empty() || c.last_ts > 0)).count();
         if !self.archived_view && !self.hidden_view && self.search.is_empty() && archived_count > 0 {
-            let r = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 48.0));
+            let r = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 44.0));
             let resp = ui.interact(r, self.eid("archived-row"), Sense::click());
             hover_rect(ui, &resp, r.shrink2(vec2(8.0, 0.0)), 8.0, pal.hover);
-            ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::CENTER_CENTER, icon::ARCHIVE, font(17.0), pal.accent);
+            ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::CENTER_CENTER, icon::ARCHIVE, font(16.0), pal.accent);
             ui.painter().text(pos2(r.left() + 82.0, r.center().y), Align2::LEFT_CENTER, "Archived", font(16.0), pal.text);
             let unread = self.store.chats.values().filter(|c| c.archived && !c.hidden && (c.unread > 0 || c.marked_unread) && !c.muted(now())).count();
             if unread > 0 {
@@ -3908,7 +3937,7 @@ impl App {
             if resp.clicked() {
                 self.archived_view = true;
             }
-            y += 48.0;
+            y += 44.0;
         }
 
         let list = Rect::from_min_max(pos2(rect.left(), y), rect.max);
@@ -4139,7 +4168,7 @@ impl App {
         // time
         let time = if ts > 0 { fmt_list_time(ts) } else { String::new() };
         let tcol = if unread && !muted { pal.badge } else { pal.dim };
-        let tg = p.layout_no_wrap(time, font(12.0), tcol);
+        let tg = p.layout_no_wrap(time, font(11.5), tcol);
         let tw = tg.size().x;
         p.galley(pos2(right - tw, r.top() + row_h * 0.24), tg, tcol);
         // name
@@ -4164,7 +4193,7 @@ impl App {
         if unread {
             let label = if unread_n > 0 { unread_n.min(999).to_string() } else { String::new() };
             let g = p.layout_no_wrap(label, bold(12.0), pal.on_badge);
-            let bw = (g.size().x + 10.0).max(20.0);
+            let bw = (g.size().x + 11.0).max(20.0);
             let br = Rect::from_center_size(pos2(rx - bw / 2.0, y2), vec2(bw, 20.0));
             let col = if muted { pal.dim } else { pal.badge };
             let k = badge_k;
@@ -4321,6 +4350,11 @@ impl App {
         };
         let av = Rect::from_center_size(pos2(head.left() + 16.0 + 20.0, head.center().y), vec2(40.0, 40.0));
         self.draw_avatar(ui, av, &id, &name);
+        if !is_group && matches!(self.presence.get(&id), Some((true, _))) {
+            let dot = pos2(av.right() - 5.0, av.bottom() - 5.0);
+            ui.painter().circle_filled(dot, 6.0, pal.header);
+            ui.painter().circle_filled(dot, 4.5, pal.accent);
+        }
         let p = ui.painter();
         let sub = match &typing {
             Some((who, _)) if is_group => format!("{} is typing…", self.store.person_name(who).trim_start_matches("~ ")),
@@ -4348,14 +4382,14 @@ impl App {
             },
         };
         let tx = av.right() + 14.0;
-        let ng = bidi::galley(p, &name, font(16.5), pal.text, (head.right() - 80.0 - tx).max(10.0), 1);
+        let ng = bidi::galley(p, &name, font(16.5), pal.text, (head.right() - 120.0 - tx).max(10.0), 1);
         if sub.is_empty() {
             let y = head.center().y - ng.size().y / 2.0;
             put(p, ng, tx, y, pal.text);
         } else {
             put(p, ng, tx, head.top() + 9.0, pal.text);
-            let col = if typing.is_some() { pal.accent } else { pal.dim };
-            let sg = bidi::galley(p, &sub, font(13.0), col, (head.right() - 80.0 - tx).max(10.0), 1);
+            let col = if typing.is_some() || sub == "online" { pal.accent } else { pal.dim };
+            let sg = bidi::galley(p, &sub, font(13.0), col, (head.right() - 120.0 - tx).max(10.0), 1);
             put(p, sg, tx, head.top() + 33.0, col);
         }
         p.hline(head.x_range(), head.bottom(), Stroke::new(1.0, pal.line));
@@ -4370,6 +4404,13 @@ impl App {
         ui.painter().text(fb.center(), Align2::CENTER_CENTER, icon::SEARCH, font(16.0), pal.dim);
         if fr.on_hover_text("Search in this chat (Ctrl+F)").clicked() {
             self.find = if self.find.is_some() { None } else { Some(Find { focus: true, ..Default::default() }) };
+        }
+        let mb2 = Rect::from_center_size(pos2(head.right() - 76.0, head.center().y), vec2(40.0, 40.0));
+        let mr2 = ui.interact(mb2, self.eid("chat-more"), Sense::click());
+        hover_circle(ui, &mr2, mb2.center(), 20.0, pal.selected);
+        ui.painter().text(mb2.center(), Align2::CENTER_CENTER, icon::MORE, font(16.0), pal.dim);
+        if mr2.on_hover_text(if is_group { "Group info" } else { "Contact info" }).clicked() {
+            actions.push(Action::Info(id.clone()));
         }
         // the search bar slides out from under the header
         let ft = ease(ui.ctx().animate_bool_with_time(self.eid(("find-bar", &id)), self.find.is_some(), anim_secs(0.16)));
@@ -4948,7 +4989,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let r = ui.max_rect();
         let p = ui.painter().with_clip_rect(r);
-        p.rect_filled(r, 0.0, if pal.dark { theme::hex(0x222e35) } else { theme::hex(0xf0f2f5) });
+        p.rect_filled(r, 0.0, pal.chat_bg);
         let moving = crate::motion::enabled();
         let s = if moving { shown_for(&ctx, self.eid("landing")) / anim_secs(1.0) } else { 99.0 };
         let fade = |delay: f32, len: f32| ease((s - delay) / len);
@@ -5034,11 +5075,11 @@ impl App {
             _ => "Welcome back",
         };
         line(greeting, 18.0, 0.18, 30.0, pal.text);
-        line("Pick a chat on the left to start talking.", 56.0, 0.28, 15.0, pal.dim);
+        line("Pick a chat to start talking.", 56.0, 0.28, 15.0, pal.dim);
 
         // keyboard hints as little keycaps
         let a = fade(0.38, 0.4);
-        let hints: [(&[&str], &str); 3] = [(&["Ctrl", "F"], "Search"), (&["Ctrl", "Tab"], "Next chat"), (&["Ctrl", "/"], "All shortcuts")];
+        let hints: [(&[&str], &str); 3] = [(&["Ctrl", "1"], "Account 1"), (&["Ctrl", "2"], "Account 2"), (&["Ctrl", "K"], "Search")];
         let key_font = font(12.0);
         let label_font = font(13.0);
         let mut parts = vec![]; // (galley, is_key, gap after)
@@ -5247,13 +5288,13 @@ impl App {
                 if d != prev_day {
                     prev_day = d;
                     prev_sender = None;
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     days.push(ui.cursor().top() - top);
                     ui.vertical_centered(|ui| {
                         let t = fmt_day(m.ts);
                         let g = ui.painter().layout_no_wrap(t, font(12.5), pal.dim);
                         let (r, _) = ui.allocate_exact_size(g.size() + vec2(24.0, 12.0), Sense::hover());
-                        ui.painter().rect_filled(r, 8.0, pal.system);
+                        ui.painter().rect_filled(r, 999.0, pal.system);
                         ui.painter().galley(r.min + vec2(12.0, 6.0), g, pal.dim);
                     });
                     ui.add_space(8.0);
@@ -5271,9 +5312,8 @@ impl App {
                 let who = (m.from_me, m.sender.clone());
                 let first = prev_sender.as_ref() != Some(&who);
                 prev_sender = Some(who);
-                if first {
-                    ui.add_space(6.0);
-                }
+                // grouped bubbles sit tight; a new sender gets clear air (visual 2)
+                ui.add_space(if first { 10.0 } else { 2.0 });
                 let hl = highlight.as_ref().is_some_and(|(h, _)| *h == m.id);
                 let y = ui.cursor().top() - top;
                 let under = ui.painter().add(egui::Shape::Noop);
@@ -5773,24 +5813,18 @@ impl App {
         if highlight {
             ui.painter().rect_filled(row.expand2(vec2(0.0, 2.0)), 0.0, Color32::from_rgba_unmultiplied(0, 168, 132, 40));
         }
-        let rounding = if first {
-            if m.from_me { CornerRadius { nw: 8, ne: 0, sw: 8, se: 8 } } else { CornerRadius { nw: 0, ne: 8, sw: 8, se: 8 } }
+        // no tail: Telegram-style asymmetric corner, small at the sender's bottom side (visual 3)
+        let rounding = if m.kind == Kind::System {
+            CornerRadius::same(10)
+        } else if m.from_me {
+            CornerRadius { nw: 12, ne: 12, sw: 12, se: 4 }
         } else {
-            CornerRadius::same(8)
+            CornerRadius { nw: 12, ne: 12, sw: 4, se: 12 }
         };
         if fill != Color32::TRANSPARENT {
             // soft shadow
             ui.painter().rect_filled(b.translate(vec2(0.0, 1.0)), rounding, Color32::from_black_alpha(if pal.dark { 50 } else { 18 }));
             ui.painter().rect_filled(b, rounding, fill);
-            if first {
-                // tail
-                let (a, c, d) = if m.from_me {
-                    (b.right_top(), b.right_top() + vec2(8.0, 0.0), b.right_top() + vec2(0.0, 10.0))
-                } else {
-                    (b.left_top(), b.left_top() - vec2(8.0, 0.0), b.left_top() + vec2(0.0, 10.0))
-                };
-                ui.painter().add(egui::Shape::convex_polygon(vec![a, c, d], fill, Stroke::NONE));
-            }
         }
         let p = ui.painter();
         let mut y = b.top() + pad.y;
@@ -5865,10 +5899,10 @@ impl App {
                 let p = ui.painter();
                 match &thumb_tex {
                     Some(t) => {
-                        p.image(t.id(), mr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        rounded_image(p, t.id(), mr, 10.0);
                     }
                     None => {
-                        p.rect_filled(mr, 6.0, pal.quote_bg);
+                        p.rect_filled(mr, 10.0, pal.quote_bg);
                         let ic = match m.kind {
                             Kind::Video | Kind::Gif => icon::VIDEO,
                             Kind::Sticker => icon::STICKER,
@@ -5882,7 +5916,10 @@ impl App {
                     p.text(mr.center(), Align2::CENTER_CENTER, icon::PLAY, font(20.0), Color32::WHITE);
                     if md.seconds > 0 {
                         let t = format!("{}:{:02}", md.seconds / 60, md.seconds % 60);
-                        p.text(mr.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, t, font(11.5), Color32::WHITE);
+                        let g = p.layout_no_wrap(t, font(11.5), Color32::WHITE);
+                        let pill = Rect::from_min_size(mr.left_bottom() + vec2(8.0, -26.0), g.size() + vec2(14.0, 8.0));
+                        p.rect_filled(pill, 999.0, Color32::from_black_alpha(120));
+                        p.galley(pill.min + vec2(7.0, 4.0), g, Color32::WHITE);
                     }
                 }
                 let mresp = ui.interact(mr, self.eid(("media", chat, &m.id)), Sense::click());
@@ -6035,8 +6072,8 @@ impl App {
         let mut mx = b.right() - pad.x;
         let on_picture = media.is_some() && body_text.is_empty() && is_visual && cards.is_empty() && !meta_inline;
         if on_picture {
-            let bg = Rect::from_min_max(pos2(mx - meta_w - 8.0, meta_y - 18.0), pos2(mx + 2.0, meta_y));
-            p.rect_filled(bg, 8.0, Color32::from_black_alpha(110));
+            let bg = Rect::from_min_max(pos2(mx - meta_w - 10.0, meta_y - 19.0), pos2(mx + 3.0, meta_y + 1.0));
+            p.rect_filled(bg, 999.0, Color32::from_black_alpha(120));
         }
         let mc = if on_picture { Color32::WHITE } else { meta_col };
         if let Some(tg) = tick_g {
@@ -6598,7 +6635,7 @@ impl App {
         let er = ui.interact(eb, self.eid("emoji-btn"), Sense::click());
         let t = ease(ui.ctx().animate_bool_with_time(self.eid("emoji-btn-hl"), er.hovered() || self.emoji_open, anim_secs(0.12)));
         hover_circle_t(ui, &er, eb.center(), 20.0, pal.selected, t);
-        ui.painter().text(eb.center(), Align2::CENTER_CENTER, icon::EMOJI, font(20.0), pal.dim);
+        ui.painter().text(eb.center(), Align2::CENTER_CENTER, icon::EMOJI, font(19.0), pal.dim);
         if er.on_hover_text("Emoji and stickers").clicked() {
             self.emoji_open = !self.emoji_open;
             self.recent_emoji = self.settings.recent_emoji.clone();
@@ -6608,7 +6645,7 @@ impl App {
         let ab = Rect::from_center_size(pos2(row.left() + 74.0, row.bottom() - 31.0), vec2(40.0, 40.0));
         let ar = ui.interact(ab, self.eid("attach-btn"), Sense::click());
         hover_circle(ui, &ar, ab.center(), 20.0, pal.selected);
-        ui.painter().text(ab.center(), Align2::CENTER_CENTER, icon::ADD, font(19.0), pal.dim);
+        ui.painter().text(ab.center(), Align2::CENTER_CENTER, icon::ADD, font(18.0), pal.dim);
         let mut pick = false;
         let mut new_poll = false;
         let mut contacts = false;
@@ -6641,7 +6678,7 @@ impl App {
 
         // text field
         let field = Rect::from_min_max(pos2(row.left() + 104.0, row.top() + 10.0), pos2(row.right() - 64.0, row.bottom() - 10.0));
-        ui.painter().rect_filled(field, 10.0, if pal.dark { theme::hex(0x2a3942) } else { Color32::WHITE });
+        ui.painter().rect_filled(field, 21.0, pal.field);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(vec2(12.0, 4.0))));
         let picks = self.mention_candidates(chat);
         if self.mention_sel >= picks.len() {
@@ -6842,7 +6879,8 @@ impl App {
             // nothing typed: the button records a voice message
             let k = 1.0 - ease(lin);
             hover_circle_t(ui, &sr, sb.center(), 21.0, pal.selected, hov(ui, &sr) * k);
-            ui.painter().text(sb.center(), Align2::CENTER_CENTER, icon::MIC, font(18.0 * (0.6 + 0.4 * k)), pal.dim.gamma_multiply(k));
+            ui.painter().circle_filled(sb.center(), 21.0 * k, pal.accent.gamma_multiply(k));
+            ui.painter().text(sb.center(), Align2::CENTER_CENTER, icon::MIC, font(18.0 * (0.6 + 0.4 * k)), pal.on_accent.gamma_multiply(k));
         }
         if lin > 0.0 {
             let k = ease_back(lin) * (1.0 - 0.08 * down);
