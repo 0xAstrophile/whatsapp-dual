@@ -193,7 +193,7 @@ pub fn register_notifications() {
         set(r"Software\Classes\whatsapprs", None, "URL:WhatsApp (Rust)");
         set(r"Software\Classes\whatsapprs", Some("URL Protocol"), "");
         set(r"Software\Classes\whatsapprs\shell\open\command", None, &format!("\"{}\" \"%1\"", exe.display()));
-        ensure_toast_shortcut(&exe, &icon);
+        ensure_toast_shortcut(&exe);
     }
     // Bind this process to the same identity the toasts are addressed to.
     // Without an explicit AUMID *and* a Start-menu shortcut carrying it,
@@ -212,7 +212,7 @@ pub fn register_notifications() {
 /// `System.AppUserModel.ID` equal to our AUMID. The NSIS installer creates a
 /// plain shortcut without that property, so do it here on every start
 /// (idempotent; also repairs installs made by older versions).
-fn ensure_toast_shortcut(exe: &std::path::Path, icon: &std::path::Path) {
+fn ensure_toast_shortcut(exe: &std::path::Path) {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
@@ -230,6 +230,17 @@ fn ensure_toast_shortcut(exe: &std::path::Path, icon: &std::path::Path) {
         return;
     }
     let link_path = dir.join("WhatsApp Dual.lnk");
+    // A shell link's icon location must be an .ico/.exe/.dll. Pointing it at
+    // the toast PNG (as dual.9-dual.12 did) renders as a blank white page in
+    // the Start menu, and because this shortcut carries our AUMID the taskbar
+    // button inherits the same generic icon. Use the installed .ico, or the
+    // exe's own embedded multi-size icon when the .ico is missing. Rewriting
+    // the shortcut on every start also repairs installs already broken.
+    let icon_loc = exe
+        .parent()
+        .map(|d| d.join("whatsapp-dual.ico"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| exe.to_path_buf());
     let r: windows::core::Result<()> = (|| unsafe {
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
@@ -238,7 +249,7 @@ fn ensure_toast_shortcut(exe: &std::path::Path, icon: &std::path::Path) {
             link.SetWorkingDirectory(PCWSTR(wide(&parent.to_string_lossy()).as_ptr()))?;
         }
         link.SetDescription(PCWSTR(wide(NOTIFY_NAME).as_ptr()))?;
-        link.SetIconLocation(PCWSTR(wide(&icon.to_string_lossy()).as_ptr()), 0)?;
+        link.SetIconLocation(PCWSTR(wide(&icon_loc.to_string_lossy()).as_ptr()), 0)?;
         // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5.
         let store: IPropertyStore = link.cast()?;
         let key = PROPERTYKEY {
@@ -258,6 +269,14 @@ fn ensure_toast_shortcut(exe: &std::path::Path, icon: &std::path::Path) {
         store.Commit()?;
         let file: IPersistFile = link.cast()?;
         file.Save(PCWSTR(wide(&link_path.to_string_lossy()).as_ptr()), true)?;
+        // Repair an existing Desktop shortcut too (never create one the user
+        // deleted): same target, same valid icon location, same identity.
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let desktop = std::path::PathBuf::from(home).join(r"Desktop\WhatsApp Dual.lnk");
+            if desktop.exists() {
+                let _ = file.Save(PCWSTR(wide(&desktop.to_string_lossy()).as_ptr()), true);
+            }
+        }
         if init.is_ok() {
             CoUninitialize();
         }

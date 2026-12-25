@@ -138,6 +138,20 @@ fn draw_avatar(ui: &Ui, center: egui::Pos2, r: f32, tex: Option<&egui::TextureHa
     }
 }
 
+/// The app logo as a cached texture (drawer footer, dialog headers), drawn
+/// from the same code as the exe/shortcut icon so every surface matches.
+fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let key = Id::new("app-logo");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return tex;
+    }
+    let (rgba, w, h) = crate::icon::rgba(96);
+    let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let tex = ctx.load_texture("app-logo", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+    tex
+}
+
 impl MultiApp {
     pub fn new(ctx: &egui::Context, demo: bool) -> MultiApp {
         let (root, registry, registry_error) = if demo {
@@ -1199,16 +1213,27 @@ impl MultiApp {
                     }
                 }
 
-                // version at the bottom
+                // logo + version at the bottom
+                let logo = logo_texture(&ctx);
+                let logo_rect = Rect::from_min_size(
+                    pos2(x, panel.bottom() - 58.0),
+                    vec2(40.0, 40.0),
+                );
+                ui.painter().image(
+                    logo.id(),
+                    logo_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
                 ui.painter().text(
-                    pos2(x, panel.bottom() - 44.0),
+                    pos2(x + 50.0, panel.bottom() - 44.0),
                     Align2::LEFT_CENTER,
                     "WhatsApp Dual",
                     bold(13.0),
                     pal.dim,
                 );
                 ui.painter().text(
-                    pos2(x, panel.bottom() - 24.0),
+                    pos2(x + 50.0, panel.bottom() - 24.0),
                     Align2::LEFT_CENTER,
                     format!("Version {}", env!("CARGO_PKG_VERSION")),
                     font(12.0),
@@ -1284,6 +1309,19 @@ impl MultiApp {
                         v.widgets.hovered.corner_radius = CornerRadius::same(255);
                         v.widgets.active.corner_radius = CornerRadius::same(255);
                         ui.style_mut().visuals.extreme_bg_color = pal.field;
+                        ui.horizontal(|ui| {
+                            let logo = logo_texture(ctx);
+                            ui.add(
+                                egui::Image::new((logo.id(), vec2(26.0, 26.0)))
+                                    .texture_options(egui::TextureOptions::LINEAR),
+                            );
+                            ui.label(
+                                egui::RichText::new("WhatsApp Dual")
+                                    .font(bold(13.0))
+                                    .color(pal.dim),
+                            );
+                        });
+                        ui.add_space(10.0);
                         match dialog {
                             Dialog::Add { mut label } => {
                                 ui.label(egui::RichText::new("Tambah akun WhatsApp").font(bold(17.0)).color(pal.text));
